@@ -58,7 +58,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "${USER_API_PORT:-8093}:8000"
+      - "127.0.0.1:${USER_API_PORT:-8093}:8000"
     volumes:
       - ./data/uploads:/app/uploads
       - ${MODELS_HOST_PATH:-./data/models}:/app/models
@@ -106,7 +106,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${DETECTION_API_PORT:-8091}:8000"
+      - "127.0.0.1:${DETECTION_API_PORT:-8091}:8000"
     volumes:
       - ./data/uploads:/app/uploads
       - ./data/results:/app/results
@@ -149,7 +149,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${TRAINING_API_PORT:-8092}:8000"
+      - "127.0.0.1:${TRAINING_API_PORT:-8092}:8000"
     volumes:
       - ./data/datasets:/app/datasets
       - ${MODELS_HOST_PATH:-./data/models}:/app/models
@@ -187,7 +187,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "${LANDING_PORT:-8090}:80"
+      - "127.0.0.1:${LANDING_PORT:-8090}:80"
     networks:
       - mepdetect-network
     healthcheck:
