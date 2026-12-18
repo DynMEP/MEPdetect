@@ -1,0 +1,16 @@
+# Send only application inputs. Keep local secrets and runtime data out of the build.
+**
+!requirements.txt
+!main.py
+!auth.py
+!db_models.py
+!detection_engine.py
+!file_processor.py
+!result_exporter.py
+!circuit_tracer.py
+!pdf_geometry.py
+!segment_graph.py
+!calibration.py
+!plan_tokens.py
+!reconcile.py
+!tools/trace_pdf.py

@@ -1,0 +1,18 @@
+# Send only application inputs. Keep local secrets and runtime data out of the build.
+**
+!nginx.conf
+!mepdetect-landing-page.html
+!login.html
+!dashboard.html
+!admin.html
+!verify-email.html
+!pricing.html
+!checkout.html
+!404.html
+!privacy.html
+!terms.html
+!css/*.css
+!js/*.js
+!assets/branding.js
+!assets/logo.svg
+!docker-entrypoint.d/10-recaptcha-site-key.sh

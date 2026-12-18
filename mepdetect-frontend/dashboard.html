@@ -543,7 +543,9 @@
 
     <script>
         // API Base URL
-        const API_BASE = window.location.origin;
+        const localStack = window.location.port === '8090';
+        const localOrigin = window.location.protocol + '//' + window.location.hostname;
+        const API_BASE = localStack ? localOrigin + ':8093' : window.location.origin;
         let authToken = localStorage.getItem('authToken') || localStorage.getItem('token');
         let currentUser = null;
 
@@ -1231,8 +1233,9 @@
         
  
  
-        const DETECTION_API = 'https://api.mepdetect.com';
-        const TRAINING_API = 'https://train.mepdetect.com';
+        const hosted = ['mepdetect.com', 'www.mepdetect.com'].includes(window.location.hostname);
+        const DETECTION_API = localStack ? localOrigin + ':8091'
+            : hosted ? 'https://api.mepdetect.com' : window.location.origin;
         let detectJobId = null;
         
         // Initialize detection file input
@@ -1246,6 +1249,11 @@
             }
         })();
         
+        function detectionHeaders() {
+            const token = localStorage.getItem('authToken') || localStorage.getItem('token');
+            return token ? { 'Authorization': 'Bearer ' + token } : {};
+        }
+
         async function handleDetectionFile(file) {
             console.log('🔍 Starting detection:', file.name);
             
@@ -1295,18 +1303,12 @@
             
             try {
 
-            const token = localStorage.getItem('authToken');  
-            const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
-            
-            const response = await fetch(`${DETECTION_API}/api/detect?${params}`, {
-                method: 'POST',
-                headers: headers,  
-                body: formData
-            });
-                
-                
-                
-                
+                const response = await fetch(DETECTION_API + '/api/detect?' + params, {
+                    method: 'POST',
+                    headers: detectionHeaders(),
+                    body: formData
+                });
+
                 if (!response.ok) {
                     throw new Error('Detection request failed');
                 }
@@ -1329,9 +1331,7 @@
             const pollInterval = setInterval(async () => {
                 try {
                     const response = await fetch(`${DETECTION_API}/api/jobs/${jobId}`, {
-                        headers: {
-                            'Authorization': `Bearer ${authToken}`
-                        }
+                        headers: detectionHeaders()
                     });
                     
                     if (!response.ok) {
@@ -1479,14 +1479,39 @@
             document.getElementById('test-detect-progress').style.display = 'none';
         }
         
-        function downloadDetectResult(format) {
+        async function downloadDetectResult(format) {
             if (!detectJobId) {
                 alert('No results available');
                 return;
             }
-            window.open(`${DETECTION_API}/api/jobs/${detectJobId}/download/${format}`, '_blank');
+            try {
+                const endpoint = DETECTION_API + '/api/jobs/' + encodeURIComponent(detectJobId)
+                    + '/download/' + encodeURIComponent(format);
+                const response = await fetch(endpoint, {
+                    headers: detectionHeaders(),
+                    cache: 'no-store'
+                });
+                if (!response.ok) {
+                    alert('Unable to download this result. Check your session and try again.');
+                    return;
+                }
+                const disposition = response.headers.get('Content-Disposition') || '';
+                const filename = /filename="([^"/\\]+)"/i.exec(disposition);
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(await response.blob());
+                link.download = filename ? filename[1] : 'MEPdetect-' + format;
+                document.body.appendChild(link);
+                try {
+                    link.click();
+                } finally {
+                    link.remove();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+                }
+            } catch {
+                alert('Download failed. Please try again.');
+            }
         }
-        
+
         async function loadDetectionModels() {
             try {
                 console.log('🔄 Loading trained models...');

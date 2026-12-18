@@ -1,0 +1,13 @@
+# Send only application inputs. Keep local secrets and runtime data out of the build.
+**
+!requirements.txt
+!requirements-cu128.txt
+!train_main.py
+!training_engine.py
+!dataset_manager.py
+!model_registry.py
+!dataset_integrity.py
+!job_queue.py
+!training_deployment.py
+!autolearn/*.py
+!autolearn/migrations/001.sql

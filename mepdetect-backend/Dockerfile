@@ -3,31 +3,21 @@ FROM python:3.10-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies (updated for Debian Trixie)
-RUN apt-get update && apt-get install -y \
-    libgl1 \
-    libglib2.0-0 \
-    libsm6 \
-    libxext6 \
-    libxrender1 \
-    libgomp1 \
-    libgthread-2.0-0 \
-    wget \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements first for better caching
-COPY requirements.txt .
-
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
-# OCR engine for reading circuit tags off sheets whose annotation is drawn as
-# curves. Installed after the Python dependencies on purpose: adding it to the
-# layer above would invalidate the pip layer and re-download torch (~2.5 GB) on
-# every deploy that touches system packages.
+# Share the CPU base across the two services. Resolve dependencies with
+# the pinned application requirements after selecting the PyTorch wheels.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    tesseract-ocr \
+    libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 \
+    tesseract-ocr tesseract-ocr-spa wget \
     && rm -rf /var/lib/apt/lists/*
+
+ARG TORCH_PROFILE=pinned
+RUN if [ "$TORCH_PROFILE" = pinned ]; then \
+        pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.2.0+cpu torchvision==0.17.0+cpu; \
+    fi
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt && pip check
 
 # Copy application code
 COPY main.py .
@@ -52,9 +42,11 @@ COPY tools/ ./tools/
 # Create necessary directories
 RUN mkdir -p /app/uploads /app/results /app/models
 
-# Download YOLO11s model directly from GitHub
-RUN wget -q https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s.pt -O /app/models/yolo11s.pt && \
-    echo "✅ Model downloaded to /app/models/"
+# Keep the public fallback outside the host-mounted registry.
+RUN mkdir -p /opt/mepdetect && \
+    wget -q https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s.pt -O /opt/mepdetect/yolo11s.pt && \
+    echo "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5  /opt/mepdetect/yolo11s.pt" | sha256sum -c -
+ENV YOLO_OFFLINE=true YOLO_AUTOINSTALL=false
 
 # Expose port
 EXPOSE 8000

@@ -1,0 +1,105 @@
+{
+  "categories": [
+    {
+      "id": 0,
+      "name": "Panelboard"
+    },
+    {
+      "id": 1,
+      "name": "Duplex receptacle"
+    }
+  ],
+  "images": [
+    {
+      "id": 0,
+      "file_name": "images/train/0000000.jpg",
+      "height": 1024,
+      "width": 1024
+    },
+    {
+      "id": 1,
+      "file_name": "images/train/0000001.jpg",
+      "height": 1024,
+      "width": 1024
+    },
+    {
+      "id": 2,
+      "file_name": "images/train/0000002.jpg",
+      "height": 1024,
+      "width": 1024
+    },
+    {
+      "id": 10,
+      "file_name": "images/train/0000010.jpg",
+      "height": 1024,
+      "width": 1024
+    }
+  ],
+  "annotations": [
+    {
+      "id": 1,
+      "image_id": 0,
+      "category_id": 1,
+      "bbox": [
+        570,
+        224,
+        59,
+        66
+      ],
+      "area": 3894,
+      "iscrowd": 0
+    },
+    {
+      "id": 2,
+      "image_id": 0,
+      "category_id": 0,
+      "bbox": [
+        410,
+        274,
+        60,
+        60
+      ],
+      "area": 3600,
+      "iscrowd": 0
+    },
+    {
+      "id": 3,
+      "image_id": 0,
+      "category_id": 1,
+      "bbox": [
+        469,
+        146,
+        41,
+        46
+      ],
+      "area": 1886,
+      "iscrowd": 0
+    },
+    {
+      "id": 4,
+      "image_id": 1,
+      "category_id": 0,
+      "bbox": [
+        254,
+        196,
+        46,
+        46
+      ],
+      "area": 2116,
+      "iscrowd": 0
+    },
+    {
+      "id": 5,
+      "image_id": 2,
+      "category_id": 0,
+      "bbox": [
+        830,
+        254,
+        60,
+        60
+      ],
+      "area": 3600,
+      "iscrowd": 0
+    }
+  ]
+}

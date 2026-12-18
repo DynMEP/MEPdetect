@@ -5,6 +5,7 @@ Wrapper for YOLO11 object detection
 
 from ultralytics import YOLO
 import cv2
+import json
 import numpy as np
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
@@ -12,9 +13,42 @@ import torch
 from datetime import datetime
 
 
+# A detector trained on COCO knows people and cars, not receptacles. It is
+# allowed as the public fallback so the open-source code runs without the
+# private weights, but its output on a drawing is meaningless and the result
+# has to say so.
+_GENERIC_CLASS_MARKERS = {"person", "car", "dog"}
+
+
+def load_class_thresholds(model_path: Path) -> Dict[str, float]:
+    """
+    Per-class confidence cut-offs stored next to the weights, if any.
+
+    The file is `<weights>.thresholds.json`, a JSON object mapping class name
+    to cut-off, chosen on a validation split. A malformed file is ignored
+    rather than half-applied.
+    """
+
+    path = Path(model_path).with_suffix(".thresholds.json")
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"⚠️  Ignoring unreadable threshold profile: {path.name}")
+        return {}
+    if not isinstance(data, dict) or not all(
+        isinstance(k, str) and isinstance(v, (int, float)) and 0.0 < v < 1.0
+        for k, v in data.items()
+    ):
+        print(f"⚠️  Ignoring malformed threshold profile: {path.name}")
+        return {}
+    return {k: float(v) for k, v in data.items()}
+
+
 class DetectionEngine:
     """YOLO11-based symbol detection engine"""
-    
+
     def __init__(
         self,
         model_path: Path,
@@ -23,7 +57,10 @@ class DetectionEngine:
         device: str = None,
         tile_size: int = 1024,
         tile_overlap: float = 0.25,
-        tile_above: int = 1600
+        tile_above: int = 1600,
+        class_thresholds: Optional[Dict[str, float]] = None,
+        cross_class_iou: float = 0.7,
+        seam_containment: float = 0.6,
     ):
         """
         Initialize detection engine
@@ -39,38 +76,57 @@ class DetectionEngine:
                 symbol falling on a seam is whole in at least one tile.
             tile_above: Sheets whose long side exceeds this are tiled. Below it
                 a single pass is both enough and cheaper.
+            class_thresholds: Per-class cut-offs that replace
+                confidence_threshold for the classes they name. None reads the
+                profile stored next to the weights, if there is one.
+            cross_class_iou: Two boxes of different classes overlapping above
+                this are one symbol the model could not decide on; the more
+                confident class is kept and the other recorded as alternative.
+            seam_containment: A box cut by a tile seam is dropped when this
+                share of its area lies inside a box found whole elsewhere.
         """
         self.confidence_threshold = confidence_threshold
         self.iou_threshold = iou_threshold
         self.tile_size = tile_size
         self.tile_overlap = tile_overlap
         self.tile_above = tile_above
-        
+        self.cross_class_iou = cross_class_iou
+        self.seam_containment = seam_containment
+
         # Auto-detect device
         if device is None:
             self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
         else:
             self.device = device
-        
+
         print(f"🔧 Loading model: {model_path}")
         print(f"🖥️  Using device: {self.device}")
-        
-        # Load model
-        if model_path.exists():
-            self.model = YOLO(str(model_path))
-        else:
-            # Try to find yolo11s.pt in models directory
-            fallback_path = Path("/app/models/yolo11s.pt")
-            if fallback_path.exists():
-                print(f"⚠️  Model not found at {model_path}, using {fallback_path}")
-                self.model = YOLO(str(fallback_path))
-            else:
-                print(f"⚠️  No models found, downloading YOLO11s pretrained")
-                self.model = YOLO('yolo11s.pt')  # Will auto-download
-        
+
+        # No silent substitute and no download at job time: a missing file
+        # means the registry and the disk disagree, and the job must fail
+        # with that message instead of returning another model's output.
+        model_path = Path(model_path)
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Model weights not found: {model_path.name}")
+        self.model = YOLO(str(model_path))
+
         # Move model to device
         self.model.to(self.device)
-        
+
+        names = self.model.names if hasattr(self.model, 'names') else {}
+        self.is_generic = _GENERIC_CLASS_MARKERS <= set(names.values())
+        if self.is_generic:
+            print("⚠️  Generic COCO weights loaded: detections on drawings are not meaningful")
+
+        self.class_thresholds = (
+            load_class_thresholds(model_path) if class_thresholds is None
+            else dict(class_thresholds)
+        )
+        # Ask the model for everything any class could keep, then cut per class.
+        self.predict_conf = min(
+            [self.confidence_threshold, *self.class_thresholds.values()]
+        )
+
         print("✅ Model loaded successfully")
     
     
@@ -98,22 +154,27 @@ class DetectionEngine:
         # see: measured on a 4096 px sheet, 10 of 191 symbols found. Cut into
         # tiles they stay near the size they had in training.
         image = cv2.imread(str(image_path))
-        if image is not None and max(image.shape[:2]) > self.tile_above:
+        if image is None:
+            raise ValueError(f"Could not read image: {image_path.name}")
+        if max(image.shape[:2]) > self.tile_above:
             detections = self._detect_tiled(image)
-            results = None
         else:
             results = self.model.predict(
-                source=str(image_path),
-                conf=self.confidence_threshold,
+                source=image,
+                conf=self.predict_conf,
                 iou=self.iou_threshold,
                 device=self.device,
                 verbose=False
             )
-            detections = self._parse_results(results[0])
+            # Ultralytics' NMS is per class, so one symbol read as two classes
+            # still comes back twice; the merge settles that here too.
+            detections = self._merge_overlapping(
+                self._keep_confident(self._parse_results(results[0]))
+            )
 
         # Calculate processing time
         processing_time = (datetime.now() - start_time).total_seconds()
-        
+
         # Prepare output
         output = {
             "image_name": image_path.name,
@@ -124,16 +185,25 @@ class DetectionEngine:
             "confidences": [d['confidence'] for d in detections],
             "processing_time": processing_time
         }
-        
-        # Save annotated image
+
+        # Save annotated image. Drawn from the final detections, so the picture
+        # shows exactly what was counted.
         if save_annotated:
-            if results is not None:
-                annotated_path = self._save_annotated(results[0], image_path)
-            else:
-                annotated_path = self._save_annotated_boxes(image, detections, image_path)
+            annotated_path = self._save_annotated_boxes(image, detections, image_path)
             output['annotated_path'] = str(annotated_path)
 
         return output
+
+
+    def _keep_confident(self, detections: List[Dict]) -> List[Dict]:
+        """Apply the per-class cut-off, or the global one for unlisted classes."""
+
+        return [
+            det for det in detections
+            if det['confidence'] >= self.class_thresholds.get(
+                det['class_name'], self.confidence_threshold
+            )
+        ]
 
 
     def _detect_tiled(self, image: np.ndarray) -> List[Dict]:
@@ -174,14 +244,21 @@ class DetectionEngine:
             batch = crops[start:start + BATCH]
             results = self.model.predict(
                 source=batch,
-                conf=self.confidence_threshold,
+                conf=self.predict_conf,
                 iou=self.iou_threshold,
                 device=self.device,
                 verbose=False
             )
-            for result, (ox, oy) in zip(results, origins[start:start + BATCH]):
-                for det in self._parse_results(result):
+            for crop, result, (ox, oy) in zip(
+                batch, results, origins[start:start + BATCH]
+            ):
+                tile_h, tile_w = crop.shape[:2]
+                # Which sides of this tile are seams rather than sheet edges.
+                seams = (ox > 0, oy > 0,
+                         ox + tile_w < width, oy + tile_h < height)
+                for det in self._keep_confident(self._parse_results(result)):
                     box = det['bbox']
+                    det['_cut'] = self._touches_seam(box, tile_w, tile_h, seams)
                     for key_x, key_y in (('x1', 'y1'), ('x2', 'y2'),
                                          ('center_x', 'center_y')):
                         box[key_x] += ox
@@ -191,38 +268,88 @@ class DetectionEngine:
         return self._merge_overlapping(detections)
 
 
+    @staticmethod
+    def _touches_seam(box: Dict, tile_w: int, tile_h: int,
+                      seams: Tuple[bool, bool, bool, bool],
+                      margin: float = 2.0) -> bool:
+        """
+        True when a box, in tile coordinates, runs into a side that is a seam.
+
+        Such a box is likely a symbol cut in half by the tile: the overlap
+        guarantees the whole symbol appears in the neighbouring tile, where
+        it should be counted instead.
+        """
+
+        left, top, right, bottom = seams
+        return ((left and box['x1'] <= margin)
+                or (top and box['y1'] <= margin)
+                or (right and box['x2'] >= tile_w - margin)
+                or (bottom and box['y2'] >= tile_h - margin))
+
+
     def _merge_overlapping(self, detections: List[Dict]) -> List[Dict]:
         """
-        Drop duplicates coming from the overlap between neighbouring tiles.
+        Reduce overlapping boxes to one per symbol.
 
-        Plain NMS per class: keep the most confident box, discard anything of
-        the same class overlapping it above the IoU threshold.
+        Three kinds of duplicate are removed, always in favour of a box found
+        whole and then of the more confident one:
+
+          * the same class twice above the IoU threshold - the double hit on
+            the overlap between tiles;
+          * a box cut by a tile seam lying mostly inside another box - half a
+            symbol whose whole version the neighbouring tile found. Plain IoU
+            misses this one, because half a box against a whole one stays
+            near 0.5;
+          * two classes on the same spot above cross_class_iou - one symbol
+            the model could not decide on. Counting both would put one
+            device in two takeoff lines; the runner-up is kept as an
+            `alternatives` entry for review instead.
 
         Args:
-            detections: Detections in sheet coordinates
+            detections: Detections in sheet coordinates. A detection may carry
+                an internal `_cut` flag, set by the tiler.
 
         Returns:
-            The subset that survives suppression
+            The surviving detections, without internal flags.
         """
 
         kept: List[Dict] = []
-        for det in sorted(detections, key=lambda d: -d['confidence']):
+        ordered = sorted(
+            detections, key=lambda d: (d.get('_cut', False), -d['confidence'])
+        )
+        for det in ordered:
             box = det['bbox']
+            area = box['width'] * box['height']
             duplicate = False
             for other in kept:
-                if other['class_id'] != det['class_id']:
-                    continue
                 ob = other['bbox']
                 ix = max(0.0, min(box['x2'], ob['x2']) - max(box['x1'], ob['x1']))
                 iy = max(0.0, min(box['y2'], ob['y2']) - max(box['y1'], ob['y1']))
                 inter = ix * iy
-                union = (box['width'] * box['height']
-                         + ob['width'] * ob['height'] - inter)
-                if union > 0 and inter / union > self.iou_threshold:
+                if inter <= 0:
+                    continue
+                other_area = ob['width'] * ob['height']
+                iou = inter / max(area + other_area - inter, 1e-9)
+                contained = inter / max(min(area, other_area), 1e-9)
+
+                if det.get('_cut') and contained > self.seam_containment:
                     duplicate = True
+                elif other['class_id'] == det['class_id']:
+                    duplicate = iou > self.iou_threshold
+                elif iou > self.cross_class_iou:
+                    duplicate = True
+                    other.setdefault('alternatives', []).append({
+                        "class_id": det['class_id'],
+                        "class_name": det['class_name'],
+                        "confidence": det['confidence'],
+                    })
+                if duplicate:
                     break
             if not duplicate:
                 kept.append(det)
+
+        for det in kept:
+            det.pop('_cut', None)
         return kept
 
 
@@ -375,7 +502,9 @@ class DetectionEngine:
         return {
             "model_type": self.model.task,
             "device": self.device,
+            "generic": self.is_generic,
             "confidence_threshold": self.confidence_threshold,
+            "class_thresholds": dict(self.class_thresholds),
             "iou_threshold": self.iou_threshold,
             "classes": self.model.names if hasattr(self.model, 'names') else {}
         }

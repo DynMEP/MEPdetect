@@ -1,0 +1,55 @@
+{
+  "synthetic": true,
+  "authorized_for": {
+    "tenant": "demo",
+    "project": "pilot"
+  },
+  "reviewer": "procedural ground truth only",
+  "authorization_reference": "generated internally",
+  "classes": [
+    "Panelboard",
+    "Duplex receptacle"
+  ],
+  "samples": [
+    {
+      "image": "0.png",
+      "label": "0.txt",
+      "kind": "verified",
+      "complete": true,
+      "split": "val",
+      "source_project": "procedural-val",
+      "revision": "A",
+      "source_sha256": "7b4057cfabe8ce776137c67f1e60e3ab4c3922f04fd14155f6bed411fe3a7ded"
+    },
+    {
+      "image": "1.png",
+      "label": "1.txt",
+      "kind": "verified",
+      "complete": true,
+      "split": "val",
+      "source_project": "procedural-val",
+      "revision": "A",
+      "source_sha256": "6916f8f45092afdeeb57e3dc6fbb9f05312819834ec1dff479d90368707cbbed"
+    },
+    {
+      "image": "2.png",
+      "label": "2.txt",
+      "kind": "verified",
+      "complete": true,
+      "split": "test",
+      "source_project": "procedural-test",
+      "revision": "A",
+      "source_sha256": "a96e3db2ca3b1b2d1ba68be7c66da5d0959795874088e2d6ae4b72f4fc5c2e0c"
+    },
+    {
+      "image": "3.png",
+      "label": "3.txt",
+      "kind": "verified",
+      "complete": true,
+      "split": "test",
+      "source_project": "procedural-test",
+      "revision": "A",
+      "source_sha256": "b3ee518da9f17ed216c4b149a5a45f5e9550e1a5898885051d10fd0050de8f2e"
+    }
+  ]
+}

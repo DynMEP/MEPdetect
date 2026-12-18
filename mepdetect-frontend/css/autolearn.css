@@ -1,0 +1,42 @@
+.al-nav { border: 0; background: transparent; text-align: left; font: inherit; }
+#section-autolearn [hidden] { display: none !important; }
+#section-autolearn h1 { margin-bottom: 1.4rem; }
+#section-autolearn h2 { margin: 0; }
+#section-autolearn h3 { color: var(--mep-ink); margin: 1.5rem 0 .5rem; font-size: 1rem; }
+#section-autolearn label { display: grid; gap: .35rem; color: var(--mep-ink-soft); font-weight: 550; }
+#section-autolearn input:not([type=checkbox]), #section-autolearn select, #section-autolearn textarea {
+    border: 1px solid var(--mep-border, #cbd5e1); background: white; border-radius: .45rem;
+    color: var(--mep-ink); padding: .5rem .65rem; max-width: 100%; font: inherit;
+}
+#section-autolearn textarea { width: min(32rem, 100%); }
+#section-autolearn details { margin: .75rem 0; }
+#section-autolearn summary { cursor: pointer; font-weight: 600; }
+#section-autolearn form { margin-top: .9rem; }
+#section-autolearn .al-row { display: flex; align-items: flex-end; flex-wrap: wrap; gap: .8rem; }
+#section-autolearn .al-consent { display: flex; align-items: flex-start; gap: .4rem; max-width: 24rem; font-size: .86rem; }
+#al-status { display: block; margin-top: .6rem; }
+#al-status[data-error=true] { color: #991b1b; }
+.al-table { overflow-x: auto; margin: .8rem 0; }
+.al-table td { max-width: 36ch; overflow-wrap: anywhere; }
+.al-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+#al-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem),1fr)); gap: .7rem; }
+.al-entry { border: 1px solid #d8dee7; border-radius: .6rem; padding: .7rem; }
+.al-entry:has(input:checked) { border-color: var(--mep-accent); }
+.al-entry .al-pictures { display: flex; gap: .5rem; margin-bottom: .5rem; }
+.al-entry figure { margin: 0; flex: 1; min-width: 0; }
+.al-entry img { display: block; width: 100%; height: 5rem; object-fit: contain; background: #fafafa; }
+.al-entry small, .al-entry figcaption { display: block; font-size: .78rem; color: #475569; overflow-wrap: anywhere; }
+#section-autolearn .al-entry label { display: flex; gap: .4rem; align-items: flex-start; }
+#al-pagination { align-items: center !important; margin-top: .7rem; }
+.al-preview { overflow: auto; }
+#al-canvas { max-width: 100%; height: auto; touch-action: none; cursor: crosshair; border: 1px solid #cbd5e1; }
+.al-performance { display: grid; gap: .45rem; }
+.al-performance > div { display: grid; grid-template-columns: minmax(6rem, 10rem) 1fr 4rem; align-items: center; gap: .6rem; }
+.al-performance meter { width: 100%; }
+
+
+#section-autolearn .btn:disabled { opacity: .5; cursor: not-allowed; }
+#al-taxonomy button { margin-top: .6rem; }
+#al-summary, #al-prerequisites, #al-resources { margin: .7rem 0; line-height: 1.5; }
+#section-autolearn select { max-width: min(34ch, 80vw); }
+#section-autolearn img:not([src]) { visibility: hidden; }

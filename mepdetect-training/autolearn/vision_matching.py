@@ -1,0 +1,518 @@
+"""Bounded local recognition and review rules. All scores are similarities."""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+
+import cv2
+import numpy as np
+
+from .vision_pages import crop, inside, intersect, normalize, union
+
+
+def descriptor(gray):
+    mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+    hu = cv2.HuMoments(cv2.moments(mask, binaryImage=True)).ravel()
+    return (np.sign(hu) * -np.log10(np.abs(hu) + 1e-20)).round(5).tolist()
+
+
+def contours(gray):
+    """Outer compactness, relative fill and number of interior contours."""
+    mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+    paths, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if not paths:
+        return [0.0, 0.0, 0.0]
+    outer = max(paths, key=cv2.contourArea)
+    area = cv2.contourArea(outer)
+    perimeter = cv2.arcLength(outer, True)
+    holes = sum(int(h[-1] >= 0 and cv2.contourArea(p) > 2) for p, h in zip(paths, hierarchy[0]))
+    return [4 * math.pi * area / max(1.0, perimeter**2), area / gray.size, float(holes)]
+
+
+def uid_for_class(symbol):
+    return (
+        ("id", symbol["class_id"])
+        if symbol["class_id"] is not None
+        else ("unmapped", symbol["normalized_description"])
+    )
+
+
+def iou(a, b):
+    overlap = intersect(a, b)
+    area = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1])
+    return overlap / max(1e-6, area - overlap)
+
+
+def templates(gray, template, rotations, scales, check=None):
+    for angle in rotations:
+        rotated = np.ascontiguousarray(np.rot90(template, k=angle // 90))
+        for scale in scales:
+            if check:
+                check()
+            w, h = round(rotated.shape[1] * scale), round(rotated.shape[0] * scale)
+            if min(w, h) < 5 or max(w, h) > 512 or w > gray.shape[1] or h > gray.shape[0]:
+                continue
+            sample = cv2.resize(rotated, (w, h), interpolation=cv2.INTER_AREA)
+            if sample.std() < 3:
+                continue
+            # Overlap tiles by w-1 / h-1 to retain occurrences crossing their boundary.
+            for y in range(0, gray.shape[0] - h + 1, 768):
+                for x in range(0, gray.shape[1] - w + 1, 768):
+                    tile = gray[y : y + 768 + h - 1, x : x + 768 + w - 1]
+                    scores = cv2.matchTemplate(tile, sample, cv2.TM_CCOEFF_NORMED)
+                    maxima = (scores >= 0.67) & (
+                        scores == cv2.dilate(scores, np.ones((5, 5), np.uint8))
+                    )
+                    ys, xs = np.where(maxima)
+                    if len(xs) > 2048:
+                        raise ValueError(
+                            "Template proposal budget exceeded; narrow sheet selection"
+                        )
+                    for yy, xx in zip(ys, xs):
+                        left, top = x + int(xx), y + int(yy)
+                        yield [left, top, left + w, top + h], float(scores[yy, xx]), angle, scale
+
+
+def _ops(path):
+    # PyMuPDF 1.23 stores a closing edge implicitly for some rotated polylines.
+    # Later releases can supply that edge explicitly. Keep the source intact.
+    ops = path["items"]
+    if (
+        path.get("closePath")
+        and len(ops) >= 2
+        and all(i[0] in ("c", "l") for i in ops)
+        and ops[-1][-1] != ops[0][1]
+        and all(a[-1] == b[1] for a, b in zip(ops, ops[1:]))
+    ):
+        return [*ops, ["l", ops[-1][-1], ops[0][1]]]
+    return ops
+
+
+def _edges(path):
+    """Use four points per primitive so curves retain their control points."""
+    for op, *args in _ops(path):
+        if op == "c":
+            yield args
+        elif op == "l":
+            yield [args[0], args[0], args[1], args[1]]
+        elif op in ("re", "qu"):
+            if op == "re":
+                x, y, r, b = args[0]
+                corners = [(x, y), (x, b), (r, b), (r, y)]
+            else:
+                ul, ur, ll, lr = args[0]
+                corners = [ul, ur, lr, ll]
+            for a, b in zip(corners, corners[1:] + corners[:1]):
+                yield [a, a, b, b]
+
+
+def _key(paths):
+    operations = [i[0] for p in paths for i in _ops(p)]
+    return (
+        operations.count("c"),
+        operations.count("l") + 4 * (operations.count("re") + operations.count("qu")),
+    )
+
+
+def geometry_signature(paths, box):
+    """Normalize strokes under translation and uniform scale, keeping fill type."""
+    center = np.array([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2])
+    size = max(0.001, box[2] - box[0], box[3] - box[1])
+    rows = [(p["type"], edge) for p in paths for edge in _edges(p)]
+    if not 0 < len(rows) <= 64:
+        return None
+    # A stroke is not interchangeable with a filled area of the same shape.
+    fills = np.array(["f" in kind for kind, _ in rows], np.float32)
+    points = (np.array([edge for _, edge in rows]) - center) / size
+    return points, fills
+
+
+def _compare(ref, observed, angles):
+    """Symmetric max nearest-edge distance, independent of path order and direction."""
+    source, fill = ref
+    actual, other_fill = observed
+    mismatch = fill[:, None] != other_fill[None, :]
+    best = (float("inf"), 0)
+    for angle in angles:
+        rotated = source
+        for _ in range(angle // 90):
+            rotated = np.stack([rotated[..., 1], -rotated[..., 0]], axis=-1)
+        direct = np.abs(rotated[:, None] - actual).max(axis=(2, 3))
+        reverse = np.abs(rotated[:, None] - actual[:, ::-1]).max(axis=(2, 3))
+        d = np.minimum(direct, reverse) + mismatch
+        distance = max(d.min(axis=0).max(), d.min(axis=1).max())
+        best = min(best, (float(distance), angle))
+    return best
+
+
+class GeometryIndex:
+    def __init__(self, paths):
+        self.cells = defaultdict(list)
+        self.anchors = defaultdict(list)
+        ends = defaultdict(list)
+        for p in paths:
+            if p["type"] == "INSERT":
+                continue
+            b = p["bbox"]
+            self.cells[(int(b[0] // 64), int(b[1] // 64))].append(p)
+            if b[2] > b[0] and b[3] > b[1]:
+                self.anchors[_key([p])].append(b)
+            # Some exporters split an outline into two half-arcs or open paths.
+            ops = _ops(p)
+            if not 1 <= len(ops) <= 8 or not all(i[0] in ("l", "c") for i in ops):
+                continue
+            first, last = [tuple(round(n, 2) for n in pt) for pt in (ops[0][1], ops[-1][-1])]
+            if first != last:
+                pair = tuple(sorted([first, last]))
+                for other in ends[pair][:4]:
+                    box = union([b, other["bbox"]])
+                    if min(box[2] - box[0], box[3] - box[1]) > 0:
+                        self.anchors[_key([p, other])].append(box)
+                ends[pair].append(p)
+
+    def query(self, box):
+        if (box[2] - box[0] + 64) * (box[3] - box[1] + 64) > 4096**2:
+            return []
+        return [
+            p
+            for x in range(int(box[0] // 64), int(box[2] // 64) + 1)
+            for y in range(int(box[1] // 64), int(box[3] // 64) + 1)
+            for p in self.cells.get((x, y), ())
+            if inside(p["bbox"], box)
+        ]
+
+    def proposals(self, symbol, rotations):
+        paths = symbol.get("vector") or []
+        if not paths or paths[0]["type"] == "INSERT" or symbol.get("embedded_text"):
+            return
+        anchor = max(
+            paths, key=lambda p: (p["bbox"][2] - p["bbox"][0]) * (p["bbox"][3] - p["bbox"][1])
+        )
+        a = anchor["bbox"]
+        width, height = a[2] - a[0], a[3] - a[1]
+        if min(width, height) <= 0.01:
+            return
+        ref = symbol["bbox"]
+        expected = geometry_signature(paths, ref)
+        if expected is None:
+            return
+        anchor_key = _key([anchor])
+        if not sum(anchor_key):
+            return
+        expected_key = _key(paths)
+        for b in self.anchors.get(anchor_key, ()):
+            sx, sy = (b[2] - b[0]) / width, (b[3] - b[1]) / height
+            if not 0.4 <= sx <= 2.5 or abs(sx / sy - 1) > 0.1:
+                continue
+            box = [b[j % 2] + (ref[j] - a[j % 2]) * (sy if j % 2 else sx) for j in range(4)]
+            neighbors = self.query(box)
+            if _key(neighbors) != expected_key:
+                continue
+            observed = geometry_signature(neighbors, box)
+            if observed is None:
+                continue
+            distance, angle = _compare(expected, observed, rotations)
+            if distance <= 0.065:
+                yield box, sx, angle, 1 - 3 * distance
+
+
+def calibrate(verified, precision_target=0.95, min_support=10):
+    """Rows must be independently adjudicated predictions on validation sources."""
+    if not 0 < precision_target <= 1 or min_support < 1:
+        raise ValueError("Invalid calibration bounds")
+    groups = defaultdict(list)
+    for row in verified:
+        if row["split"] != "validation" or row["verified"] is not True or not row["source_group"]:
+            raise ValueError(
+                "Calibration requires identified independent verified validation groups"
+            )
+        score = float(row["score"])
+        if not math.isfinite(score) or not 0 <= score <= 1 or type(row["correct"]) is not bool:
+            raise ValueError("Invalid validation observation")
+        if type(row["class_id"]) is not int or row["class_id"] < 0:
+            raise ValueError("Canonical integer class ID required")
+        groups[row["class_id"]].append((score, row["correct"], row["source_group"]))
+    result = {}
+    for class_id, rows in groups.items():
+        if len({r[2] for r in rows}) < 2 or not any(not r[1] for r in rows):
+            continue
+        for cut in sorted({r[0] for r in rows}):
+            selected = [r[1] for r in rows if r[0] >= cut]
+            if len(selected) >= min_support and sum(selected) / len(selected) >= precision_target:
+                result[class_id] = cut
+                break
+    return result
+
+
+def status(class_id, score, margin, corroborated, thresholds):
+    if class_id is None or margin < 0.06 or not math.isfinite(score + margin):
+        return "UNKNOWN"
+    if score < 0.69:
+        return "REJECTED"
+    cutoff = (thresholds or {}).get(class_id)
+    if cutoff is not None and 0 <= cutoff <= 1 and corroborated and score >= cutoff:
+        return "AUTO_ACCEPTED"
+    return "REVIEW_REQUIRED"
+
+
+def _groups(detections):
+    """Joint NMS across tiles, competing classes, scales and methods."""
+    grid = defaultdict(set)
+    groups = []
+    for score, box, symbol, method, angle, factor in sorted(
+        detections, key=lambda d: (-d[0], d[2].get("status") != "APPROVED")
+    ):
+        cells = [
+            (x, y)
+            for x in range(int(box[0] // 64), int(box[2] // 64) + 1)
+            for y in range(int(box[1] // 64), int(box[3] // 64) + 1)
+        ]
+        nearby = set().union(*(grid[c] for c in cells))
+        group = next((i for i in sorted(nearby) if iou(groups[i][0], box) >= 0.45), None)
+        if group is None:
+            group = len(groups)
+            groups.append((box, {}))
+            for c in cells:
+                grid[c].add(group)
+        classes = groups[group][1]
+        key = uid_for_class(symbol)
+        if key not in classes:
+            classes[key] = dict(
+                score=score, symbol=symbol, evidence={}, angle=angle, scale=factor, scales=set()
+            )
+        classes[key]["evidence"].setdefault(method, score)
+        if method == "template_ncc":
+            classes[key]["scales"].add(round(factor, 3))
+    return groups
+
+
+def _rank(classes, patch, context, encoder):
+    geometry = np.asarray(descriptor(patch))
+    contour = np.asarray(contours(patch))
+    normalized_context = {normalize(t) for t in context}
+    embeddings = {}
+    for item in classes.values():
+        symbol = item["symbol"]
+        evidence = item["evidence"]
+        angle = item["angle"]
+        if encoder and symbol.get("embedding"):
+            if angle not in embeddings:
+                embeddings[angle] = encoder(np.rot90(patch, -int(angle // 90)))
+            similarity = float(np.clip(np.dot(embeddings[angle], symbol["embedding"]), -1, 1))
+            evidence["embedding"] = similarity
+        distance = float(np.mean(np.abs(geometry - symbol["descriptor"])))
+        item["shape_distance"] = distance
+        evidence["shape"] = 1 / (1 + distance)
+        if symbol.get("contours"):
+            evidence["contour"] = 1 / (1 + float(np.mean(np.abs(contour - symbol["contours"]))))
+        evidence["scales"] = len(item["scales"])
+        # Nearby context can resolve identical variants only with a literal
+        # description match. A bare tag shared across designs is insufficient.
+        description = symbol["normalized_description"]
+        if len(description) >= 3 and description in normalized_context:
+            evidence["context"] = 1.0
+            item["score"] = min(1.0, item["score"] + 0.08)
+        elif len(classes) > 1 and any(
+            c["symbol"]["normalized_description"] in normalized_context
+            and len(c["symbol"]["normalized_description"]) >= 3
+            for c in classes.values()
+        ):
+            item["score"] = max(0.0, item["score"] - 0.08)
+    return sorted(classes.values(), key=lambda c: -c["score"])
+
+
+def match_page(
+    gray,
+    page,
+    symbols,
+    excluded,
+    vectors,
+    lines,
+    *,
+    teacher=None,
+    encoder=None,
+    thresholds=None,
+    check=None,
+    methods=("template_ncc", "pdf_vector", "cad_block"),
+    rotations=(0, 90, 180, 270),
+    scales=(0.75, 1.0, 1.25),
+    use_embedding=True,
+):
+    """Combine competing symbols at one location before removing duplicates."""
+    scale = page["render_scale"]
+    detections = []
+    index = GeometryIndex(vectors)
+
+    def add(symbol, box, score, method, angle=0, factor=1):
+        if (
+            not inside(box, page["extent"])
+            or any(intersect(box, b) > 0 for b in excluded)
+            or min(box[2] - box[0], box[3] - box[1]) <= 0
+        ):
+            return
+        if max(box[2] - box[0], box[3] - box[1]) * scale > 2048:
+            return
+        if len(detections) >= 30000:
+            raise ValueError("Page exceeds proposal budget")
+        detections.append((score, list(box), symbol, method, angle, factor))
+
+    for symbol, reference in symbols:
+        if check:
+            check()
+        # PDF point scales cannot be transferred to drawings in arbitrary CAD or raster units.
+        same_units = symbol.get("coordinate_system") == page["coordinate_system"]
+        source_scale = symbol.get("render_scale", scale) if same_units else scale
+        factors = [f * scale / source_scale for f in scales]
+        if "template_ncc" in methods:
+            for box, score, angle, factor in templates(gray, reference, rotations, factors, check):
+                add(
+                    symbol,
+                    [v / scale for v in box],
+                    score,
+                    "template_ncc",
+                    angle,
+                    factor * source_scale / scale,
+                )
+        if page["coordinate_system"] == "pdf_points" and "pdf_vector" in methods:
+            for box, factor, angle, score in index.proposals(symbol, rotations):
+                add(symbol, box, score, "pdf_vector", angle, factor)
+        if page["coordinate_system"] == "cad_world" and "cad_block" in methods:
+            block = min(
+                (v for v in symbol["vector"] if v["type"] == "INSERT"),
+                key=lambda v: len(v["parents"]),
+                default=None,
+            )
+            if block is None or not block.get("definition_hash"):
+                continue
+            for ref in vectors:
+                if (
+                    ref["name"] == block["name"]
+                    and ref["definition_hash"] == block["definition_hash"]
+                ):
+                    add(
+                        symbol,
+                        ref["bbox"],
+                        1.0,
+                        "cad_block",
+                        ref["rotation"],
+                        abs(ref["scales"][0]),
+                    )
+
+    predictions = teacher(gray) if teacher else []
+    output = []
+    for n, (box, classes) in enumerate(_groups(detections)):
+        if check and n % 50 == 0:
+            check()
+        w = box[2] - box[0]
+        neighborhood = [box[0] - 10, box[1] - 10, box[2] + w * 2, box[3] + 10]
+        near_text = [text for text, b in lines if intersect(neighborhood, b) > 0][:6]
+        patch = crop(gray, box, scale)
+        ranked = _rank(classes, patch, near_text, encoder if use_embedding else None)
+        best = ranked[0]
+        symbol = best["symbol"]
+        evidence = best["evidence"]
+        class_id = symbol["class_id"]
+        teacher_match = False
+        conflicts = False
+        for prediction in predictions:
+            if iou([n / scale for n in prediction["bbox"]], box) >= 0.5:
+                if prediction["class_id"] == class_id and class_id is not None:
+                    name = prediction.get("method", "yolo11")
+                    evidence[name] = max(evidence.get(name, 0), prediction["score"])
+                    teacher_match |= name == "yolo11"
+                else:
+                    conflicts = True
+        margin = best["score"] - (ranked[1]["score"] if len(ranked) > 1 else 0)
+        corroborated = (
+            teacher_match
+            and symbol.get("status") == "APPROVED"
+            and evidence.get("contour", 1.0) >= 0.35
+            and best["angle"] in symbol.get("allowed_rotations", [0])
+        )
+        verdict = status(class_id, best["score"], margin, corroborated, thresholds)
+        if conflicts or evidence.get("embedding", 1) < 0.5:
+            verdict = "UNKNOWN"
+        methods_used = sorted(set(evidence) - {"scales", "shape", "contour", "embedding"})
+        output.append(
+            dict(
+                symbol_id=symbol["id"],
+                class_id=class_id if verdict != "UNKNOWN" else None,
+                bbox=box,
+                score=best["score"],
+                method="+".join(methods_used),
+                evidence=evidence,
+                status=verdict,
+                orientation=best["angle"],
+                scale=best["scale"],
+                margin=margin,
+                runner_up_class=ranked[1]["symbol"]["class_id"] if len(ranked) > 1 else None,
+                context=near_text,
+                shape_distance=best["shape_distance"],
+                embedding_similarity=evidence.get("embedding"),
+                conflicting_teacher=conflicts,
+            )
+        )
+    # Preserve teacher-only proposals, including unknown classes and missed labels.
+    for pred in sorted(predictions, key=lambda p: -p["score"]):
+        box = [v / scale for v in pred["bbox"]]
+        if (
+            not inside(box, page["extent"])
+            or any(intersect(box, b) for b in excluded)
+            or min(box[2] - box[0], box[3] - box[1]) <= 0
+        ):
+            continue
+        if any(iou(box, row["bbox"]) >= 0.45 for row in output):
+            continue
+        mapped = [
+            s
+            for s, _ in symbols
+            if s["class_id"] == pred["class_id"] and pred["class_id"] is not None
+        ]
+        method = pred.get("method", "yolo11")
+        output.append(
+            dict(
+                symbol_id=mapped[0]["id"] if mapped else None,
+                class_id=pred["class_id"] if mapped else None,
+                bbox=box,
+                score=float(pred["score"]),
+                method=method,
+                margin=0.0,
+                evidence={method: float(pred["score"])},
+                status="REVIEW_REQUIRED" if mapped else "UNKNOWN",
+            )
+        )
+    if page["coordinate_system"] == "cad_world" and "cad_block" in methods:
+        # Surface one representative of repeated unclassified definitions for review.
+        # A block name alone is insufficient to assign a class or count an object.
+        repeated = defaultdict(list)
+        for ref in vectors:
+            box = ref["bbox"]
+            if (
+                ref["parents"]
+                or not ref.get("definition_hash")
+                or not inside(box, page["extent"])
+                or any(intersect(box, b) for b in excluded)
+                or min(box[2] - box[0], box[3] - box[1]) < 3
+                or max(box[2] - box[0], box[3] - box[1]) > 1024
+            ):
+                continue
+            repeated[ref["definition_hash"]].append(ref)
+        for instances in repeated.values():
+            ref = instances[0]
+            if len(instances) < 2 or any(iou(ref["bbox"], row["bbox"]) >= 0.45 for row in output):
+                continue
+            output.append(
+                dict(
+                    symbol_id=None,
+                    class_id=None,
+                    description=ref["name"],
+                    bbox=ref["bbox"],
+                    method="cad_unmapped",
+                    margin=0.0,
+                    score=None,
+                    evidence={"instances": len(instances)},
+                    status="UNKNOWN",
+                )
+            )
+    return output

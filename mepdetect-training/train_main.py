@@ -3,7 +3,7 @@ MEPdetect Training API
 Train custom YOLO11 models on your symbols
 """
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, BackgroundTasks, Form
+from fastapi import FastAPI, File, UploadFile, HTTPException, Form
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -12,15 +12,17 @@ import uvicorn
 import asyncio
 import os
 import shutil
-import threading
+import secrets
 from datetime import datetime
-import json
 import uuid
 from pathlib import Path
-import yaml
+import psycopg2
 
 # Import training modules
-from training_engine import TrainingEngine
+from training_engine import TrainingEngine, TrainingStopped
+from training_deployment import current_default, deploy_global
+from job_queue import JobQueue
+from autolearn.api import router as learning_router
 from dataset_manager import DatasetManager
 from model_registry import ModelRegistry
 
@@ -32,6 +34,8 @@ app = FastAPI(
     redoc_url="/api/redoc"
 )
 
+app.include_router(learning_router)
+
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
@@ -41,20 +45,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# API key auth. The trained weights are private IP: without this, anyone who
-# finds the public URL can download them (/api/models/{id}/download), upload
-# models or delete them. Set TRAINING_API_KEY in the environment to require an
-# X-API-Key header on every /api/* route; if unset, behavior is unchanged
-# (local/dev use). /health stays open for the docker healthcheck.
-TRAINING_API_KEY = os.environ.get("TRAINING_API_KEY", "")
-
+# Only health and descriptive root endpoints are public.
 from starlette.requests import Request as _Request
 
 
 @app.middleware("http")
 async def _require_api_key(request: _Request, call_next):
-    if TRAINING_API_KEY and request.url.path.startswith("/api"):
-        if request.headers.get("x-api-key") != TRAINING_API_KEY:
+    if request.url.path not in ("/", "/health"):
+        if request.method == "OPTIONS" and request.headers.get("access-control-request-method"):
+            return await call_next(request)
+        key = os.getenv("TRAINING_API_KEY")
+        if not key:
+            return JSONResponse(status_code=503, content={"detail": "Training API access is disabled"})
+        supplied = request.headers.get("x-api-key", "")
+        if not secrets.compare_digest(supplied.encode(), key.encode()):
             return JSONResponse(status_code=401, content={"detail": "API key required"})
     return await call_next(request)
 
@@ -64,15 +68,10 @@ dataset_manager = DatasetManager()
 model_registry = ModelRegistry()
 
 # Storage directories
-DATASETS_DIR = Path("/app/datasets")
-MODELS_DIR = Path("/app/models")
-TRAINING_DIR = Path("/app/training")
-
-for directory in [DATASETS_DIR, MODELS_DIR, TRAINING_DIR]:
-    directory.mkdir(parents=True, exist_ok=True)
-
-# In-memory training job tracking
-training_jobs = {}
+DATASETS_DIR = dataset_manager.datasets_dir
+MODELS_DIR = model_registry.models_dir
+TRAINING_DIR = Path(os.getenv("TRAINING_DIR", "/app/training"))
+training_jobs = JobQueue(TRAINING_DIR)
 datasets = {}
 
 
@@ -93,10 +92,14 @@ class TrainingConfig(BaseModel):
     dataset_id: str
     model_size: str = Field(default="s", pattern="^(n|s|m|l|x)$")
     epochs: int = Field(default=100, ge=1, le=1000)
-    batch_size: int = Field(default=16, ge=1, le=64)
-    image_size: int = Field(default=640, ge=320, le=1280)
+    batch_size: int = Field(default=4, ge=1, le=64)
+    max_seconds: int = Field(default=3600, ge=1, le=86400)
+    optimizer: str = Field(default="AdamW", pattern="^(AdamW|Adam|SGD)$")
+    freeze: int = Field(default=0, ge=0, le=16)
+    augmentation_strength: float = Field(default=0.5, ge=0, le=1)
+    image_size: int = Field(default=640, ge=320, le=1536)
     learning_rate: float = Field(default=0.01, ge=0.0001, le=0.1)
-    patience: int = Field(default=50, ge=10, le=200)
+    patience: int = Field(default=50, ge=1, le=200)
     save_period: int = Field(default=10, ge=1, le=100)
     augment: bool = True
 
@@ -151,7 +154,7 @@ async def health_check():
     return {
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
-        "active_trainings": len([j for j in training_jobs.values() if j['status'] == 'training']),
+        "active_trainings": sum(j['status'] == 'training' for j in training_jobs.active()),
         "total_datasets": len(datasets),
         "total_models": len(list(MODELS_DIR.glob("*.pt")))
     }
@@ -160,6 +163,40 @@ async def health_check():
 # ============================================================================
 # Dataset Management Endpoints
 # ============================================================================
+
+def require_mutable(dataset_id):
+    if any(job["dataset_id"] == dataset_id for job in training_jobs.active()):
+        raise HTTPException(409, "A queued, active or paused job uses this dataset")
+
+
+def class_names(value):
+    names = [c.strip() for c in value.split(",")]
+    if not all(names) or len(set(names)) != len(names) or any(len(c.splitlines()) != 1 for c in names):
+        raise HTTPException(422, "Each canonical class must have a unique nonempty name")
+    return names
+
+
+async def save_upload(upload, path, limit_mb):
+    with path.open("xb") as out:
+        while block := await upload.read(1024 * 1024):
+            if out.tell() + len(block) > limit_mb * 1024**2:
+                raise ValueError("Upload exceeds configured limit")
+            out.write(block)
+
+
+@app.put("/api/datasets/{dataset_id}/source-groups")
+async def set_source_groups(dataset_id: str, groups: Dict[str, str]):
+    if dataset_id not in datasets:
+        raise HTTPException(404, "Dataset not found")
+    require_mutable(dataset_id)
+    try:
+        await dataset_manager.set_groups(dataset_id, groups)
+        report = await dataset_manager.validate_dataset(dataset_id)
+        datasets[dataset_id]["status"] = "ready" if report["valid"] else "invalid"
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return {"images": len(groups)}
+
 
 @app.post("/api/datasets")
 async def create_dataset(
@@ -177,7 +214,7 @@ async def create_dataset(
     """
     
     dataset_id = str(uuid.uuid4())
-    class_list = [c.strip() for c in classes.split(',')]
+    class_list = class_names(classes)
     
     # Create dataset directory structure
     dataset_path = await dataset_manager.create_dataset(
@@ -222,7 +259,7 @@ async def upload_dataset_images(
     if split not in ['train', 'val', 'test']:
         raise HTTPException(status_code=400, detail="Split must be train, val, or test")
     
-    # Upload images
+    require_mutable(dataset_id)
     uploaded = await dataset_manager.upload_images(
         dataset_id,
         files,
@@ -256,7 +293,9 @@ async def upload_labels(
     if dataset_id not in datasets:
         raise HTTPException(status_code=404, detail="Dataset not found")
     
-    # Upload labels
+    require_mutable(dataset_id)
+    if split not in ("train", "val", "test"):
+        raise HTTPException(422, "Unknown split")
     uploaded = await dataset_manager.upload_labels(
         dataset_id,
         files,
@@ -301,7 +340,7 @@ async def delete_dataset(dataset_id: str):
     if dataset_id not in datasets:
         raise HTTPException(status_code=404, detail="Dataset not found")
     
-    # Delete dataset directory
+    require_mutable(dataset_id)
     dataset_path = Path(datasets[dataset_id]['path'])
     if dataset_path.exists():
         shutil.rmtree(dataset_path)
@@ -314,7 +353,6 @@ async def delete_dataset(dataset_id: str):
 
 @app.post("/api/datasets/upload-zip")
 async def upload_dataset_zip(
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     dataset_name: str = Form(...),
     classes: str = Form(...),
@@ -343,24 +381,24 @@ async def upload_dataset_zip(
         raise HTTPException(status_code=400, detail="File must be a ZIP archive")
     
     # Create dataset ID
-    dataset_id = str(uuid.uuid4())[:8]
+    if merge_into:
+        if merge_into not in datasets:
+            raise HTTPException(404, "Target dataset not found")
+        require_mutable(merge_into)
+    dataset_id = str(uuid.uuid4())
     
+    class_list = class_names(classes)
     # Save uploaded ZIP temporarily
-    temp_dir = Path("/app/temp")
+    temp_dir = TRAINING_DIR / "temp"
     temp_dir.mkdir(exist_ok=True)
     
     zip_path = temp_dir / f"{dataset_id}.zip"
     
     try:
         # Save ZIP file
-        with open(zip_path, "wb") as f:
-            content = await file.read()
-            f.write(content)
-        
-        print(f"📦 Uploaded ZIP: {file.filename} ({len(content) / 1024 / 1024:.1f} MB)")
+        await save_upload(file, zip_path, int(os.getenv("MAX_DATASET_SIZE", "1000")))
         
         # Create dataset directory structure
-        class_list = [c.strip() for c in classes.split(',')]
         await dataset_manager.create_dataset(
             dataset_id=dataset_id,
             name=dataset_name,
@@ -393,11 +431,14 @@ async def upload_dataset_zip(
         
         # Merge if requested
         if merge_into and merge_into in datasets:
+            require_mutable(merge_into)
             merge_result = await dataset_manager.merge_datasets(
                 source_id=dataset_id,
                 target_id=merge_into
             )
             result['merge'] = merge_result
+            datasets[merge_into]["image_count"] = (await dataset_manager.get_statistics(merge_into))["total_images"]
+            datasets[merge_into]["status"] = "labeled"
         
         # Cleanup ZIP
         zip_path.unlink()
@@ -423,7 +464,9 @@ async def upload_dataset_zip(
         if dataset_id in datasets:
             del datasets[dataset_id]
         
-        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+        if isinstance(e, HTTPException):
+            raise
+        raise HTTPException(422, "Dataset import failed: " + str(e)) from e
 
 
 @app.get("/api/datasets/{dataset_id}/validate")
@@ -459,6 +502,7 @@ async def merge_datasets_endpoint(source_id: str, target_id: str):
     if target_id not in datasets:
         raise HTTPException(status_code=404, detail=f"Target dataset not found: {target_id}")
     
+    require_mutable(target_id)
     try:
         result = await dataset_manager.merge_datasets(
             source_id=source_id,
@@ -468,11 +512,12 @@ async def merge_datasets_endpoint(source_id: str, target_id: str):
         # Update target dataset statistics
         stats = await dataset_manager.get_statistics(target_id)
         datasets[target_id]['image_count'] = stats['total_images']
+        datasets[target_id]["status"] = "labeled"
         
         return result
     
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Merge failed: {str(e)}")
+        raise HTTPException(422, "Dataset merge failed: " + str(e)) from e
 
 
 
@@ -481,10 +526,7 @@ async def merge_datasets_endpoint(source_id: str, target_id: str):
 # ============================================================================
 
 @app.post("/api/train", response_model=TrainingResponse)
-async def start_training(
-    background_tasks: BackgroundTasks,
-    config: TrainingConfig
-):
+async def start_training(config: TrainingConfig):
     """
     Start training a custom model
     
@@ -503,13 +545,19 @@ async def start_training(
     if config.dataset_id not in datasets:
         raise HTTPException(status_code=404, detail="Dataset not found")
     
-    if datasets[config.dataset_id]['status'] != 'labeled':
-        raise HTTPException(status_code=400, detail="Dataset must have labels")
-    
+    dataset = datasets[config.dataset_id]
+    if dataset["status"] not in {"labeled", "ready"}:
+        raise HTTPException(400, "Dataset must have labels")
+    if config.max_seconds > int(os.getenv("TRAINING_MAX_SECONDS", "86400")):
+        raise HTTPException(422, "Training exceeds configured time budget")
+    report = await dataset_manager.validate_dataset(config.dataset_id)
+    if not report["valid"]:
+        raise HTTPException(422, report["errors"][:10])
+
     # Create training job
     job_id = str(uuid.uuid4())
     
-    training_jobs[job_id] = {
+    job = {
         "job_id": job_id,
         "status": "queued",
         "progress": 0,
@@ -519,27 +567,19 @@ async def start_training(
         "message": "Training queued",
         "created_at": datetime.now().isoformat(),
         "dataset_id": config.dataset_id,
-        "config": config.dict()
+        "config": config.model_dump(),
+        "dataset_digest": report["stats"]["digest"],
     }
-    
-    # Start training in background
-    background_tasks.add_task(
-        run_training,
-        job_id,
-        config
-    )
-    
-    return TrainingResponse(**training_jobs[job_id])
+    training_jobs.enqueue(job)
+    return TrainingResponse(**job)
 
 
 @app.get("/api/training/{job_id}", response_model=TrainingResponse)
 async def get_training_status(job_id: str):
-    """Get training job status"""
-    
-    if job_id not in training_jobs:
-        raise HTTPException(status_code=404, detail="Training job not found")
-    
-    return TrainingResponse(**training_jobs[job_id])
+    job = training_jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Training job not found")
+    return TrainingResponse(**job)
 
 
 @app.get("/api/training")
@@ -548,23 +588,17 @@ async def list_training_jobs():
     return {"jobs": list(training_jobs.values())}
 
 
-@app.post("/api/training/{job_id}/stop")
-async def stop_training(job_id: str):
-    """Stop training job"""
-    
-    if job_id not in training_jobs:
-        raise HTTPException(status_code=404, detail="Training job not found")
-    
-    if training_jobs[job_id]['status'] != 'training':
-        raise HTTPException(status_code=400, detail="Job is not currently training")
-    
-    # Signal training to stop
-    await training_engine.stop_training(job_id)
-    
-    training_jobs[job_id]['status'] = 'stopped'
-    training_jobs[job_id]['message'] = 'Training stopped by user'
-    
-    return {"status": "stopped", "job_id": job_id}
+@app.post("/api/training/{job_id}/{action}")
+async def control_training(job_id: str, action: str):
+    if action == "cancel":
+        action = "stop"
+    if action not in {"stop", "pause", "resume"} or not training_jobs.get(job_id):
+        raise HTTPException(404, "Unknown job or operation")
+    try:
+        status = training_jobs.control(job_id, action)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return {"status": status, "job_id": job_id}
 
 
 # ============================================================================
@@ -612,7 +646,10 @@ async def download_model(model_id: str):
 async def delete_model(model_id: str):
     """Delete model"""
     
-    success = await model_registry.delete_model(model_id)
+    try:
+        success = await model_registry.delete_model(model_id)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
     
     if not success:
         raise HTTPException(status_code=404, detail="Model not found")
@@ -632,7 +669,7 @@ async def upload_model(
     name: str = Form(...),
     classes: str = Form(...),
     description: str = Form(""),
-    model_type: str = Form("yolo11")
+    detector_type: str = Form("yolo11", alias="model_type")
 ):
     """
     Upload pre-trained model (.pt file)
@@ -650,22 +687,15 @@ async def upload_model(
         raise HTTPException(status_code=400, detail="File must be a .pt file")
     
     # Save uploaded file temporarily
-    temp_dir = Path("/app/temp")
+    temp_dir = TRAINING_DIR / "temp"
     temp_dir.mkdir(exist_ok=True)
     
-    temp_path = temp_dir / file.filename
+    temp_path = temp_dir / (str(uuid.uuid4()) + ".pt")
+    class_list = class_names(classes)
     
     try:
         # Save file
-        with open(temp_path, "wb") as f:
-            content = await file.read()
-            f.write(content)
-        
-        size_mb = len(content) / (1024 * 1024)
-        print(f"📤 Uploaded model file: {file.filename} ({size_mb:.1f} MB)")
-        
-        # Parse classes
-        class_list = [c.strip() for c in classes.split(',')]
+        await save_upload(file, temp_path, 500)
         
         # Upload to registry
         model_id = await model_registry.upload_model(
@@ -673,14 +703,11 @@ async def upload_model(
             name=name,
             classes=class_list,
             description=description,
-            model_type=model_type
+            model_type=detector_type
         )
         
         # Get model info
         model_info = await model_registry.get_model(model_id)
-        
-        # Cleanup temp file
-        temp_path.unlink()
         
         return {
             "status": "success",
@@ -689,12 +716,10 @@ async def upload_model(
             "model_info": model_info
         }
     
-    except Exception as e:
-        # Cleanup on error
-        if temp_path.exists():
-            temp_path.unlink()
-        
-        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 @app.put("/api/models/{model_id}")
@@ -713,14 +738,17 @@ async def update_model(
     - classes: New comma-separated class names (optional)
     """
     
-    if model_id not in (await model_registry.list_models()):
+    if not await model_registry.get_model(model_id):
         raise HTTPException(status_code=404, detail="Model not found")
     
     # Parse classes if provided
     class_list = None
     if classes:
-        class_list = [c.strip() for c in classes.split(',')]
+        class_list = class_names(classes)
     
+    if class_list and class_list != (await model_registry.get_model(model_id))["classes"]:
+        raise HTTPException(409, "Canonical class IDs are immutable")
+
     # Update model
     success = await model_registry.update_model_info(
         model_id=model_id,
@@ -743,163 +771,25 @@ async def update_model(
 
 
 @app.post("/api/models/{model_id}/deploy")
+@app.post("/api/models/{model_id}/set-as-best")
 async def deploy_model_to_detection(model_id: str):
-    """
-    Deploy trained model to detection API
-    
-    Copies the trained model to 'best.pt' so the detection API uses it.
-    Since both containers share /opt/mepdetect-shared/models/, 
-    this makes the model immediately available for detection.
-    
-    Args:
-        model_id: ID of the model to deploy
-        
-    Returns:
-        Deployment confirmation with model details
-    """
-    
-    # Get model from registry
     model = await model_registry.get_model(model_id)
-    
-    if not model:
-        raise HTTPException(status_code=404, detail="Model not found")
-    
     try:
-        # Source: trained model
-        source_path = Path(model['path'])
-        
-        if not source_path.exists():
-            raise HTTPException(status_code=404, detail="Model file not found")
-        
-        # Destination: best.pt (what detection API uses)
-        dest_path = MODELS_DIR / "best.pt"
-        
-        # Copy model to best.pt
-        shutil.copy(source_path, dest_path)
-        
-        print(f"🚀 Deployed model {model_id} to detection API")
-        print(f"📁 Source: {source_path}")
-        print(f"📁 Dest: {dest_path}")
-        
-        return {
-            "message": "Model deployed successfully",
-            "model_id": model_id,
-            "model_name": model['name'],
-            "deployment_path": str(dest_path),
-            "metrics": model['metrics'],
-            "classes": model['classes'],
-            "num_classes": model['num_classes'],
-            "note": "Detection API will use this model for all new detection requests"
-        }
-        
-    except Exception as e:
-        print(f"❌ Deployment error: {str(e)}")
-        raise HTTPException(
-            status_code=500, 
-            detail=f"Deployment failed: {str(e)}"
-        )
+        return await asyncio.to_thread(deploy_global, model_id, model, MODELS_DIR)
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise HTTPException(409, "Independent validation or checkpoint verification failed") from error
+    except LookupError as error:
+        raise HTTPException(404, "Model not found") from error
+    except (RuntimeError, psycopg2.Error) as error:
+        raise HTTPException(503, "PostgreSQL model registry unavailable") from error
 
 
 @app.get("/api/deployment/status")
 async def get_deployment_status():
-    """
-    Check which model is currently deployed in detection API
-    
-    Returns info about the active 'best.pt' model if it exists,
-    and tries to identify which trained model it matches.
-    
-    Returns:
-        Deployment status and active model information
-    """
-    
-    best_model_path = MODELS_DIR / "best.pt"
-    
-    if not best_model_path.exists():
-        return {
-            "deployed": False,
-            "message": "No model currently deployed (best.pt not found)",
-            "deployment_path": str(best_model_path)
-        }
-    
-    # Get file info
-    best_model_size = best_model_path.stat().st_size
-    best_model_modified = datetime.fromtimestamp(best_model_path.stat().st_mtime)
-    
-    # Try to find which trained model this is (by matching file size)
-    deployed_model = None
-    models = await model_registry.list_models()
-    
-    for model in models:
-        model_path = Path(model['path'])
-        if model_path.exists() and model_path.stat().st_size == best_model_size:
-            # Likely this model (matching file size)
-            deployed_model = model
-            break
-    
-    return {
-        "deployed": True,
-        "deployment_path": str(best_model_path),
-        "size_mb": round(best_model_size / (1024 * 1024), 2),
-        "deployed_model": deployed_model,
-        "last_modified": best_model_modified.isoformat(),
-        "note": "This is the model currently being used by the detection API"
-    }
-
-
-@app.post("/api/models/{model_id}/set-as-best")
-async def set_model_as_best(model_id: str):
-    """
-    Alternative deployment method using symlink
-    
-    Creates a symbolic link from best.pt to the trained model,
-    instead of copying. This saves disk space but may not work
-    on all filesystems.
-    
-    Args:
-        model_id: ID of the model to set as best
-        
-    Returns:
-        Link creation confirmation
-    """
-    
-    model = await model_registry.get_model(model_id)
-    
-    if not model:
-        raise HTTPException(status_code=404, detail="Model not found")
-    
     try:
-        source_path = Path(model['path'])
-        best_path = MODELS_DIR / "best.pt"
-        
-        # Remove existing best.pt if it exists
-        if best_path.exists():
-            best_path.unlink()
-        
-        # Try to create symlink (Linux/Mac) or copy (Windows)
-        try:
-            best_path.symlink_to(source_path)
-            method = "symlink"
-            print(f"🔗 Created symlink: best.pt -> {source_path.name}")
-        except (OSError, NotImplementedError):
-            # Fallback to copy if symlink not supported
-            shutil.copy(source_path, best_path)
-            method = "copy"
-            print(f"📋 Copied model to best.pt (symlink not supported)")
-        
-        return {
-            "message": f"Model set as best ({method})",
-            "model_id": model_id,
-            "model_name": model['name'],
-            "source": str(source_path),
-            "destination": str(best_path),
-            "method": method
-        }
-        
-    except Exception as e:
-        raise HTTPException(
-            status_code=500, 
-            detail=f"Failed to set as best: {str(e)}"
-        )
+        return await asyncio.to_thread(current_default)
+    except (RuntimeError, ValueError, psycopg2.Error) as error:
+        raise HTTPException(503, "PostgreSQL default model is unavailable or ambiguous") from error
 
 
 # ============================================================================
@@ -948,74 +838,55 @@ async def get_annotation_tools():
 # Background Processing
 # ============================================================================
 
-# Training is CPU-bound for its whole run and the chain below is `async def`
-# without ever awaiting real I/O, so as a BackgroundTask it ran *on* the event
-# loop and stalled the worker for the length of the job -- minutes to hours.
-# /health, status polling and /api/training/{id}/stop were all unanswerable
-# exactly while a training was in flight, which is the only time they matter.
-# Starlette runs plain `def` background tasks in a worker thread, so this
-# wrapper hands the job its own loop off the main one.
-#
-# One at a time, matching the container's 4 CPUs / 3 GB: jobs queue on the
-# semaphore now instead of on the event loop, leaving the API responsive.
-MAX_CONCURRENT_TRAININGS = 1
-_training_slots = threading.Semaphore(MAX_CONCURRENT_TRAININGS)
+def run_training(job):
+    """Run in a durable queue worker so the API remains responsive."""
+    asyncio.run(_training_job(job))
 
 
-def run_training(*args, **kwargs):
-    """Background entry point for a training job."""
-    with _training_slots:
-        asyncio.run(_training_job(*args, **kwargs))
+async def _training_job(job):
+    config = TrainingConfig(**job["config"])
+    job_id = job["job_id"]
+    dataset = datasets[config.dataset_id]
+    report = await dataset_manager.validate_dataset(config.dataset_id)
+    if not report["valid"] or job["dataset_digest"] != report["stats"]["digest"]:
+        raise ValueError("Dataset has changed since queueing")
+    classes = report["stats"]["classes"]
 
+    def progress(update):
+        training_jobs.update(job_id, {"training", "pausing", "stopping"}, **update)
 
-async def _training_job(job_id: str, config: TrainingConfig):
-    """Run training job in background"""
-    
+    def stop_requested():
+        return training_jobs.shutdown.is_set() or training_jobs.get(job_id)["status"] != "training"
+
     try:
-        training_jobs[job_id]['status'] = 'training'
-        training_jobs[job_id]['message'] = 'Training started'
-        
-        # Get dataset info
-        dataset = datasets[config.dataset_id]
-        dataset_path = Path(dataset['path'])
-        
-        # Run training
-        result = await training_engine.train(
-            job_id=job_id,
-            dataset_path=dataset_path,
-            config=config,
-            on_progress=lambda progress: update_training_progress(job_id, progress)
-        )
-        
-        # Save model
-        model_id = await model_registry.save_model(
-            training_job_id=job_id,
-            model_path=result['model_path'],
-            dataset_name=dataset['name'],
-            classes=dataset['classes'],
-            metrics=result['metrics']
-        )
-        
-        # Update job status
-        training_jobs[job_id]['status'] = 'completed'
-        training_jobs[job_id]['progress'] = 100
-        training_jobs[job_id]['metrics'] = result['metrics']
-        training_jobs[job_id]['model_id'] = model_id
-        training_jobs[job_id]['message'] = 'Training completed successfully'
-        
-    except Exception as e:
-        training_jobs[job_id]['status'] = 'failed'
-        training_jobs[job_id]['message'] = f'Training failed: {str(e)}'
-        raise
+        result = job.get("pending")
+        if not result:
+            with dataset_manager.training_view(config.dataset_id, TRAINING_DIR, stop_requested) as view:
+                result = await training_engine.train(
+                    job_id, view, config, progress,
+                    checkpoints=model_registry.checkpoints(config.dataset_id, classes),
+                    resume=job.get("resume", False), should_stop=stop_requested,
+                )
+        # Persist completion before registration so interrupted saves can replay.
+        result["model_path"] = str(result["model_path"])
+        if not training_jobs.update(job_id, {"training"}, status="saving", pending=result):
+            raise TrainingStopped()
+    except TrainingStopped:
+        training_jobs.update(job_id, {"pausing"}, status="paused", message="Paused")
+        training_jobs.update(job_id, {"stopping"}, status="stopped", message="Stopped")
+        if training_jobs.shutdown.is_set():
+            training_jobs.update(job_id, {"training"}, status="queued", resume=True,
+                                 message="Interrupted by shutdown")
+        return
 
-
-def update_training_progress(job_id: str, progress: Dict):
-    """Update training progress"""
-    
-    if job_id in training_jobs:
-        training_jobs[job_id]['epoch'] = progress.get('epoch', 0)
-        training_jobs[job_id]['progress'] = int(progress.get('progress', 0))
-        training_jobs[job_id]['metrics'] = progress.get('metrics', {})
+    model_id = await model_registry.save_model(
+        training_job_id=job_id, model_path=Path(result["model_path"]),
+        dataset_name=dataset["name"], dataset_id=config.dataset_id,
+        classes=classes, metrics=result["metrics"],
+    )
+    training_jobs.update(job_id, {"saving"}, status="completed", progress=100,
+                         metrics=result["metrics"], model_id=model_id, pending=None,
+                         initialization=result["initialization"], message="Training completed")
 
 
 # ============================================================================
@@ -1035,6 +906,8 @@ async def startup_event():
     
     # Load existing models
     await model_registry.load_models()
+    if os.getenv("TRAINING_API_KEY") and os.getenv("TRAINING_CONCURRENCY", "1") != "0":
+        training_jobs.start(run_training, int(os.getenv("TRAINING_CONCURRENCY", "1")))
     
     print(f"✅ Loaded {len(datasets)} datasets")
     print(f"✅ Loaded {len(await model_registry.list_models())} models")
@@ -1044,6 +917,7 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     """Cleanup on shutdown"""
+    training_jobs.close()
     print("👋 MEPdetect Training API shutting down...")
 
 

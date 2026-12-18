@@ -7,6 +7,8 @@ a YOLO11 model, and works out how those symbols are wired together. The result
 is a netlist and a per-circuit device count, exportable as CSV, Excel, a DXF
 overlay or a PDF report.
 
+[Private learning from drawing legends](docs/autolearn/ARCHITECTURE.md)
+
 Licensed under [AGPL-3.0](LICENSE).
 
 ---
@@ -69,9 +71,11 @@ compose wrapper uses it to derive the Postgres environment).
 cp mepdetect-user-api/.env.example mepdetect-user-api/.env
 ```
 
-Fill in at least `POSTGRES_PASSWORD` — it is the only variable with no default,
-and Postgres will not start without it. Generate the session secrets with
-`openssl rand -hex 32`. If you want the login page's reCAPTCHA to work, set
+Fill in at least `POSTGRES_PASSWORD` and `SECRET_KEY` — they have no default,
+and the stack will not start without them. Generate `SECRET_KEY` and the other
+session secrets with `openssl rand -hex 32`; a published placeholder such as
+`change-me-in-production` is refused, because a token signed with a known key
+can be forged for any account. If you want the login page's reCAPTCHA to work, set
 `RECAPTCHA_SITE_KEY` and `RECAPTCHA_SECRET_KEY` from your own Google
 credentials; the site key is injected into the served pages when the
 `landing-page` container starts, so no deployment's key sits in this source.
@@ -149,6 +153,37 @@ pip install -r mepdetect-backend/requirements.txt
 ```bash
 python -m pytest mepdetect-backend/tests -q
 ```
+
+## Measuring accuracy on real drawings
+
+A model change, a threshold profile or a change to tiling is only an
+improvement if it scores better on drawings the model never saw, through the
+same path a detection job takes. Two tools support that loop; the drawings and
+their annotations stay outside the repository.
+
+Pre-label windows of real sheets for a person to correct in an offline YOLO
+annotator (LabelImg, X-AnyLabeling):
+
+```bash
+python mepdetect-backend/tools/prelabel.py --model weights.pt --pages pages.json --out review/
+```
+
+Score a model on a corrected set, per class, with precision, recall, F1 and the
+count error per sheet and class (WAPE):
+
+```bash
+python mepdetect-backend/tools/benchmark.py --model weights.pt --set review/ --out report.json
+```
+
+Split the annotated windows by project before using them: windows from a
+project used to train or calibrate a model say nothing about how it does on the
+next project.
+
+Per-class confidence cut-offs, chosen on a calibration split, can be stored
+next to the weights as `<weights>.thresholds.json` (`{"class_name": 0.4, ...}`);
+the detector applies them to the classes they name. Each job's result records
+the model and the cut-offs that produced it, and flags a run on the generic
+COCO fallback, whose output is not a symbol takeoff.
 
 ## Scope and verification
 

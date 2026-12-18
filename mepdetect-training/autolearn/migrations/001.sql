@@ -1,0 +1,12 @@
+CREATE TABLE IF NOT EXISTS records (
+    kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY, created TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, args TEXT NOT NULL,
+    created TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, error TEXT, request TEXT
+);
+PRAGMA user_version = 1;

@@ -45,3 +45,14 @@ graphify-out/
 
 # Configuración local de editor: lleva rutas absolutas de la máquina de cada uno.
 .claude/
+
+# Local training and learning state: job queues, private autolearn stores,
+# Ultralytics run folders and exported weights. They hold private drawings'
+# derivatives and must stay on the machine that produced them.
+*.sqlite3
+state.db
+runs/
+.yolo/
+*.onnx
+*.engine
+.ruff_cache/

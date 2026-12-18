@@ -5,7 +5,7 @@ Works independently, optional database logging
 
 from fastapi import (
     BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException,
-    Query, UploadFile,
+    Query, Response, UploadFile,
 )
 from dataclasses import dataclass
 from fastapi.responses import FileResponse, JSONResponse
@@ -16,6 +16,7 @@ import uvicorn
 import asyncio
 import os
 import tempfile
+import re
 import shutil
 import threading
 from datetime import datetime
@@ -74,6 +75,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 # Initialize components
@@ -83,9 +85,9 @@ result_exporter = ResultExporter()
 circuit_tracer = CircuitTracer()
 
 # Storage directories
-UPLOAD_DIR = Path("/app/uploads")
-RESULTS_DIR = Path("/app/results")
-MODELS_DIR = Path("/app/models")
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "/app/uploads"))
+RESULTS_DIR = Path(os.getenv("RESULTS_DIR", "/app/results"))
+MODELS_DIR = Path(os.getenv("MODELS_DIR", "/app/models"))
 
 for directory in [UPLOAD_DIR, RESULTS_DIR, MODELS_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
@@ -149,53 +151,100 @@ class JobStatus(BaseModel):
 # ============================================================================
 
 def get_user_id_from_token(authorization: Optional[str] = None) -> Optional[int]:
-    """Extract user ID from authorization header"""
-    if not authorization or not DATABASE_AVAILABLE:
+    """Authenticate user-api access tokens against the current account state."""
+    if not authorization or not authorization.startswith("Bearer "):
         return None
-    
+    secret = os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY")
+    if not SessionLocal or not secret or secret == "change-me-in-production":
+        raise HTTPException(503, "Detection account verification unavailable")
+
+    import jwt
+    from sqlalchemy.exc import SQLAlchemyError
+
     try:
-        # Extract token from "Bearer <token>"
-        if not authorization.startswith("Bearer "):
-            return None
-        
-        token = authorization.replace("Bearer ", "")
-
-        # Import JWT library
-        import jwt
-
-        # No fallback signing key. A default here would validate any token
-        # forged with that publicly known string, which is an authentication
-        # bypass for every account. Without a configured key, nobody is
-        # authenticated and the job runs anonymously.
-        SECRET_KEY = os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY")
-        if not SECRET_KEY:
-            print("⚠️  JWT_SECRET_KEY is not set - treating request as anonymous")
-            return None
-
-        # Decode token
-        payload = jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
-        
-        # Get user email from token
-        email = payload.get("sub")
-        if not email:
-            return None
-        
-        # Look up user in database
-        if SessionLocal:
-            db = SessionLocal()
-            try:
-                user = db.query(User).filter(User.email == email).first()
-                if user:
-                    print(f"✅ Authenticated user: {email} (ID: {user.id})")
-                    return user.id
-            finally:
-                db.close()
-        
+        payload = jwt.decode(authorization[7:], secret, algorithms=["HS256"],
+                             options={"require": ["exp", "sub", "type"]})
+    except (jwt.InvalidTokenError, ValueError, TypeError):
         return None
-        
-    except Exception as e:
-        print(f"⚠️  Token validation failed: {str(e)}")
+    if payload["type"] != "access" or not isinstance(payload["sub"], str):
         return None
+    try:
+        with SessionLocal() as db:
+            return db.query(User.id).filter(
+                User.email == payload["sub"], User.is_active.is_(True)
+            ).scalar()
+    except SQLAlchemyError:
+        raise HTTPException(503, "Detection account verification unavailable")
+
+
+def upload_owner(authorization):
+    # Standalone clients may omit credentials. A failed login must never create
+    # an anonymous result that the client expected to be account-private.
+    if authorization is None:
+        return None
+    user_id = get_user_id_from_token(authorization)
+    if user_id is None:
+        raise HTTPException(401, "Valid access token required")
+    return user_id
+
+
+def visible_job(job_id, authorization):
+    job = jobs.get(job_id)
+    if job is not None:
+        owner = job["user_id"]
+        if owner is None or owner == get_user_id_from_token(authorization):
+            return job
+    raise HTTPException(404, "Job not found")
+
+
+def upload_limit():
+    value = os.getenv("MAX_UPLOAD_SIZE", "50MB").strip().upper()
+    match = re.fullmatch(r"([1-9][0-9]*)\s*([KMG]?)(?:I?B)?", value)
+    if not match:
+        raise ValueError("Invalid MAX_UPLOAD_SIZE")
+    units = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
+    return int(match[1]) * units[match[2]]
+
+
+async def save_uploads(job_id: str, files: List[UploadFile]) -> List[Path]:
+    """Check the whole batch before publishing a job or scheduling detection."""
+    maximum = min(50, int(os.getenv("MAX_BATCH_SIZE", "50")))
+    if not 1 <= len(files) <= maximum:
+        raise HTTPException(400, f"Expected between 1 and {maximum} files")
+    allowed = file_processor.supported_image_formats | {".pdf", ".dxf"}
+    limit = upload_limit()
+    folder = UPLOAD_DIR / job_id
+    paths = []
+    for index, upload in enumerate(files, 1):
+        name = upload.filename or ""
+        if not name.isprintable() or any(ch in name for ch in ("/", "\\", ":")):
+            raise HTTPException(400, "Invalid drawing filename")
+        extension = Path(name).suffix.lower()
+        if extension not in allowed:
+            raise HTTPException(400, "Use PDF, DXF or a supported image. Convert DWG to DXF first.")
+        if upload.size is not None and upload.size > limit:
+            raise HTTPException(413, "Drawing exceeds the upload limit")
+        # Keep recognizable sheet names. Numbering disambiguates identical
+        # filenames and avoids reserved device names on Windows.
+        stem = re.sub(r"[^a-zA-Z0-9_-]", "_", Path(name).stem)[:80]
+        paths.append(folder / f"{index:03d}_{stem}{extension}")
+
+    folder.mkdir(mode=0o700, exist_ok=False)
+    try:
+        for path, upload in zip(paths, files):
+            size = 0
+            with path.open("xb") as target:
+                while chunk := await upload.read(1024**2):
+                    size += len(chunk)
+                    if size > limit:
+                        raise HTTPException(413, "Drawing exceeds the upload limit")
+                    target.write(chunk)
+            if not size:
+                raise HTTPException(400, "Empty drawing")
+    except BaseException:
+        shutil.rmtree(folder)
+        raise
+    return paths
 
 
 def log_detection_to_db(
@@ -252,14 +301,57 @@ def get_db_connection():
         password=os.getenv("DB_PASSWORD", ""),
     )
 
+def public_local_models():
+    """Explicit offline fallback. Never enumerate training candidates."""
+    return set(os.getenv("PUBLIC_LOCAL_MODELS", "yolo11s,yolo11n").split(","))
+
+
+def resolve_model(model_id):
+    if not model_id or model_id == "default":
+        path, name, _ = get_default_model_path()
+        if path:
+            return Path(path), name
+        for candidate in ("best.pt", "yolo11s.pt", "yolo11n.pt"):
+            path = MODELS_DIR / candidate
+            if path.is_file() and not path.is_symlink():
+                return path, "default_fallback"
+        bundled = Path("/opt/mepdetect/yolo11s.pt")
+        if bundled.is_file():
+            return bundled, "default_fallback"
+        return MODELS_DIR / "yolo11s.pt", "default_fallback"
+    from contextlib import closing
+    try:
+        with closing(get_db_connection()) as conn, conn.cursor() as cursor:
+            # The global default is public by definition, even on rows written
+            # before that rule. Private tenant models stay unreachable by name.
+            cursor.execute("""SELECT file_path FROM models
+                              WHERE name=%s AND is_active AND (is_public OR is_default)""",
+                           (model_id,))
+            row = cursor.fetchone()
+            if row:
+                path = Path(row[0]).resolve()
+                if path.is_file() and path.parent == MODELS_DIR.resolve() and path.suffix == ".pt":
+                    return path, model_id
+    except psycopg2.Error:
+        pass
+    if model_id in public_local_models():
+        path = MODELS_DIR / (model_id + ".pt")
+        if path.is_file() and not path.is_symlink() and path.resolve().parent == MODELS_DIR.resolve():
+            return path, model_id
+    raise ValueError("Unknown or unavailable public model")
+
+
 def get_default_model_path():
     """Get the default model path from database"""
     try:
         conn = get_db_connection()
         cursor = conn.cursor(cursor_factory=RealDictCursor)
         
+        # Resolve by the default flags only. is_public must not hide the
+        # default: older deploys wrote it as private, and the detector then
+        # ran a fallback model without saying so.
         cursor.execute("""
-            SELECT file_path, name, display_name 
+            SELECT file_path, name, display_name, is_public
             FROM models 
             WHERE is_default = true AND is_active = true 
             LIMIT 1
@@ -270,6 +362,9 @@ def get_default_model_path():
         conn.close()
         
         if result:
+            if not result['is_public']:
+                print(f"Warning: Default model {result['name']} is marked private; "
+                      "the registry migration repairs it")
             model_path = result['file_path']
             if os.path.exists(model_path):
                 return model_path, result['name'], result['display_name']
@@ -318,7 +413,7 @@ async def list_models():
 
     Served from the registry table, which is the same source used to resolve
     the default, so the picker and the engine cannot disagree. Falls back to
-    listing the weights directory when the table is unavailable — that listing
+    listing explicitly allowed local weights when the table is unavailable — that listing
     has no display names or metrics, but it is better than an empty picker.
     """
 
@@ -330,7 +425,7 @@ async def list_models():
             SELECT name, display_name, description, file_path,
                    is_default, accuracy_metrics, supported_classes
             FROM models
-            WHERE is_active = true
+            WHERE is_active = true AND (is_public = true OR is_default = true)
             ORDER BY is_default DESC, display_name
         """)
         rows = cursor.fetchall()
@@ -356,6 +451,8 @@ async def list_models():
 
     if not models and MODELS_DIR.exists():
         for model_file in sorted(MODELS_DIR.glob("*.pt")):
+            if model_file.stem not in public_local_models() or model_file.is_symlink():
+                continue
             models.append({
                 "model_id": model_file.stem,
                 "name": model_file.stem,
@@ -475,18 +572,7 @@ async def detect_symbols(
     real_distance = settings.real_distance
     units = settings.units
 
-    # Get user ID (optional)
-    user_id = get_user_id_from_token(authorization)
-
-    # Validate file type
-    allowed_extensions = {'.pdf', '.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.dwg', '.dxf'}
-    file_ext = Path(file.filename).suffix.lower()
-
-    if file_ext not in allowed_extensions:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported file type: {file_ext}"
-        )
+    user_id = upload_owner(authorization)
 
     # Scale calibration: two reference pixels and their real distance
     try:
@@ -496,6 +582,7 @@ async def detect_symbols(
 
     # Create job
     job_id = str(uuid.uuid4())
+    file_path, = await save_uploads(job_id, [file])
     timestamp = datetime.now().isoformat()
     
     jobs[job_id] = {
@@ -509,15 +596,6 @@ async def detect_symbols(
         "result": None,
         "user_id": user_id
     }
-    
-    # Save uploaded file
-    job_dir = UPLOAD_DIR / job_id
-    job_dir.mkdir(exist_ok=True)
-    
-    file_path = job_dir / file.filename
-    with open(file_path, "wb") as f:
-        content = await file.read()
-        f.write(content)
     
     # Process in background
     background_tasks.add_task(
@@ -555,10 +633,7 @@ async def detect_batch(
     real_distance = settings.real_distance
     units = settings.units
 
-    user_id = get_user_id_from_token(authorization)
-
-    if len(files) > 50:
-        raise HTTPException(status_code=400, detail="Maximum 50 files per batch")
+    user_id = upload_owner(authorization)
 
     try:
         calibration = parse_reference(ref_points, real_distance, units)
@@ -567,6 +642,7 @@ async def detect_batch(
 
     # Create batch job
     job_id = str(uuid.uuid4())
+    file_paths = await save_uploads(job_id, files)
     timestamp = datetime.now().isoformat()
     
     jobs[job_id] = {
@@ -580,18 +656,6 @@ async def detect_batch(
         "result": None,
         "user_id": user_id
     }
-    
-    # Save all files
-    job_dir = UPLOAD_DIR / job_id
-    job_dir.mkdir(exist_ok=True)
-    
-    file_paths = []
-    for file in files:
-        file_path = job_dir / file.filename
-        with open(file_path, "wb") as f:
-            content = await file.read()
-            f.write(content)
-        file_paths.append(file_path)
     
     # Process in background
     background_tasks.add_task(
@@ -611,22 +675,17 @@ async def detect_batch(
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobStatus)
-async def get_job_status(job_id: str):
-    """Get detection job status"""
-    if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return JobStatus(**jobs[job_id])
+async def get_job_status(job_id: str, response: Response, authorization: Optional[str] = Header(None)):
+    """Get detection job status."""
+    response.headers["Cache-Control"] = "private, no-store"
+    return JobStatus(**visible_job(job_id, authorization))
 
 
 @app.get("/api/jobs/{job_id}/download/{file_type}")
-async def download_result(job_id: str, file_type: str):
-    """Download detection results"""
-    
-    if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-    
-    job = jobs[job_id]
-    
+async def download_result(job_id: str, file_type: str, authorization: Optional[str] = Header(None)):
+    """Download a result only from the requesting account's job directory."""
+    job = visible_job(job_id, authorization)
+
     if job['status'] != 'completed':
         raise HTTPException(status_code=400, detail="Job not completed")
     
@@ -638,15 +697,16 @@ async def download_result(job_id: str, file_type: str):
     if file_type not in files:
         raise HTTPException(status_code=404, detail=f"File type '{file_type}' not found")
     
-    file_path = Path(files[file_type])
-    
-    if not file_path.exists():
+    file_path = Path(files[file_type]).resolve()
+    folder = RESULTS_DIR.resolve() / job_id
+    if not file_path.is_relative_to(folder) or not file_path.is_file():
         raise HTTPException(status_code=404, detail="File not found on disk")
     
     return FileResponse(
         path=str(file_path),
         filename=file_path.name,
-        media_type='application/octet-stream'
+        media_type='application/octet-stream',
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     )
 
 
@@ -821,30 +881,7 @@ async def _detection_job(
     
     try:
         # Determine model
-        if model_id and model_id != 'default':
-            model_path = MODELS_DIR / f"{model_id}.pt"
-            if not model_path.exists():
-                raise ValueError(f"Model not found: {model_id}")
-            model_name = model_id
-        else:
-            # Get default model from database
-            default_path, default_name, default_display = get_default_model_path()
-            
-            if default_path and os.path.exists(default_path):
-                model_path = Path(default_path)
-                model_name = default_name
-                print(f"Using default model from database: {default_display} ({default_name})")
-            else:
-                # Fallback to file system search
-                model_path = MODELS_DIR / "best.pt"
-                if not model_path.exists():
-                    model_path = MODELS_DIR / "yolo11s.pt"
-                if not model_path.exists():
-                    model_path = MODELS_DIR / "yolo11n.pt"
-                model_name = "default_fallback"
-                print(f"Using fallback model: {model_path}")
-        
-        # Initialize detection engine
+        model_path, model_name = resolve_model(model_id)
         detection_engine = DetectionEngine(
             model_path=model_path,
             confidence_threshold=confidence
@@ -880,6 +917,7 @@ async def _detection_job(
         # Combine results
         combined_result = combine_results(results)
         combined_result['processing_time'] = processing_time
+        combined_result['model'] = model_summary(model_name, detection_engine)
 
         tokens_summary = plan_tokens.summarize_tokens(
             [r.get('tokens', []) for r in results]
@@ -994,29 +1032,7 @@ async def _batch_job(
     """Process batch detection job"""
     
     try:
-        if model_id and model_id != 'default':
-            model_path = MODELS_DIR / f"{model_id}.pt"
-            if not model_path.exists():
-                raise ValueError(f"Model not found: {model_id}")
-            model_name = model_id
-        else:
-            # Get default model from database
-            default_path, default_name, default_display = get_default_model_path()
-            
-            if default_path and os.path.exists(default_path):
-                model_path = Path(default_path)
-                model_name = default_name
-                print(f"Using default model from database: {default_display} ({default_name})")
-            else:
-                # Fallback to file system search
-                model_path = MODELS_DIR / "best.pt"
-                if not model_path.exists():
-                    model_path = MODELS_DIR / "yolo11s.pt"
-                if not model_path.exists():
-                    model_path = MODELS_DIR / "yolo11n.pt"
-                model_name = "default_fallback"
-                print(f"Using fallback model: {model_path}")
-        
+        model_path, model_name = resolve_model(model_id)
         detection_engine = DetectionEngine(
             model_path=model_path,
             confidence_threshold=confidence
@@ -1025,6 +1041,7 @@ async def _batch_job(
         jobs[job_id]['status'] = 'processing'
         jobs[job_id]['message'] = f'Processing {len(file_paths)} files...'
         
+        start_time = datetime.now()
         all_results = []
         batch_sources = []
 
@@ -1044,6 +1061,8 @@ async def _batch_job(
 
         # Combine results
         combined_result = combine_results(all_results)
+        combined_result['model'] = model_summary(model_name, detection_engine)
+        combined_result["processing_time"] = (datetime.now() - start_time).total_seconds()
 
         tokens_summary = plan_tokens.summarize_tokens(
             [r.get('tokens', []) for r in all_results]
@@ -1132,6 +1151,30 @@ async def _batch_job(
         jobs[job_id]['status'] = 'failed'
         jobs[job_id]['message'] = f'Error: {str(e)}'
         raise
+
+
+def model_summary(model_name: str, engine: DetectionEngine) -> Dict[str, Any]:
+    """
+    What produced the counts, stated in the result itself.
+
+    A takeoff read later has to say which weights and which cut-offs made it,
+    and a run on the generic COCO fallback has to be impossible to mistake for
+    a symbol takeoff.
+    """
+
+    generic = bool(getattr(engine, "is_generic", False))
+    summary = {
+        "name": model_name,
+        "generic": generic,
+        "confidence_threshold": getattr(engine, "confidence_threshold", None),
+        "class_thresholds": dict(getattr(engine, "class_thresholds", {}) or {}),
+    }
+    if generic:
+        summary["warning"] = (
+            "Generic COCO weights: no MEP symbol model is configured, so these "
+            "detections are not a symbol takeoff."
+        )
+    return summary
 
 
 def combine_results(results: List[Dict]) -> Dict:

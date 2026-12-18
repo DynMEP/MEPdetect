@@ -88,7 +88,6 @@ def create_admin_user():
         print(f"Email: {admin_user.email}")
         print(f"Name: {admin_user.full_name}")
         print(f"Role: {admin_user.role.value}")
-        print(f"API Key: {admin_user.api_key}")
         print()
         print("You can now login at: http://localhost:8093/login.html")
         print()

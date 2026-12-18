@@ -1,0 +1,10 @@
+# Repository text is stored with LF; checkouts on Windows may still use CRLF.
+* text=auto eol=lf
+*.sh text eol=lf
+dcompose text eol=lf
+Dockerfile text eol=lf
+*.png binary
+*.jpg binary
+*.pdf binary
+*.pt binary
+*.zip binary

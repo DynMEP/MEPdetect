@@ -3,39 +3,42 @@ FROM python:3.10-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies (fixed for Debian Trixie)
-RUN apt-get update && apt-get install -y \
-    libgl1 \
-    libglib2.0-0 \
-    libsm6 \
-    libxext6 \
-    libxrender1 \
-    libgomp1 \
-    libgthread-2.0-0 \
-    wget \
+# Share the CPU base across the two services. Resolve dependencies with
+# the pinned application requirements after selecting the PyTorch wheels.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 \
+    tesseract-ocr tesseract-ocr-spa wget \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements first for better caching
-COPY requirements.txt .
+ARG TORCH_PROFILE=pinned
+RUN if [ "$TORCH_PROFILE" = pinned ]; then \
+        pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.2.0+cpu torchvision==0.17.0+cpu; \
+    fi
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+# Copy requirements first for better caching
+COPY requirements.txt requirements-cu128.txt ./
+
+# Fetch only the CUDA wheels from PyTorch. Resolve all their dependencies
+# with the application pins on PyPI, including the NVIDIA runtime packages.
+RUN if [ "$TORCH_PROFILE" = "cu128" ]; then \
+        pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cu128 -r requirements-cu128.txt && \
+        grep -Ev '^torch(vision)?==' requirements.txt > /tmp/common.txt && \
+        pip install --no-cache-dir -r requirements-cu128.txt -r /tmp/common.txt; \
+    else pip install --no-cache-dir -r requirements.txt; fi && pip check
 
 # Copy application code
 COPY train_main.py .
 COPY training_engine.py .
 COPY dataset_manager.py .
-COPY model_registry.py .
+COPY model_registry.py dataset_integrity.py job_queue.py training_deployment.py ./
+COPY autolearn/ ./autolearn/
 
 # Create necessary directories
 RUN mkdir -p /app/datasets /app/models /app/training
 
-# Download default YOLO11 models (fixed - no .pt extension)
-RUN python -c "from ultralytics import YOLO; \
-    YOLO('yolo11n'); \
-    YOLO('yolo11s'); \
-    YOLO('yolo11m')" || \
-    echo "Models will download on first use"
+# Operate on local inputs only. Generic initialization uses the bundled YAML.
+ENV YOLO_OFFLINE=true YOLO_AUTOINSTALL=false
 
 # Expose port
 EXPOSE 8000

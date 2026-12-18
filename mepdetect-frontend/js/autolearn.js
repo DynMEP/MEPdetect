@@ -1,0 +1,356 @@
+/* Authenticated project workspace for the existing MEPdetect administration shell. */
+(() => {
+    'use strict';
+    const byId = name => document.getElementById('al-' + name);
+    const node = (tag, text) => {
+        const el = document.createElement(tag);
+        if (text != null) el.textContent = String(text);
+        return el;
+    };
+    const addButton = (text, action) => {
+        const el = node('button', text);
+        el.type = 'button';
+        el.className = 'btn btn-sm';
+        el.onclick = () => perform(action);
+        return el;
+    };
+    let project = '', state, busy = false, pageIndex = 0, generation = 0, refreshTimer;
+    const selected = new Set();
+    const objectUrls = new Set();
+    const empty = '-';
+    function message(text, error = false) {
+        byId('status').textContent = text;
+        byId('status').dataset.error = String(error);
+    }
+    async function request(route, method = 'GET', payload, image = false) {
+        const upload = payload instanceof FormData;
+        const headers = { Authorization: 'Bearer ' + authToken };
+        if (payload && !upload) headers['Content-Type'] = 'application/json';
+        const res = await fetch(API_BASE + '/admin/autolearn/' + route + '?project=' + encodeURIComponent(project), {
+            method, headers, cache: 'no-store',
+            body: upload ? payload : payload && JSON.stringify(payload)
+        });
+        if (!res.ok) {
+            const error = await res.json().catch(() => ({}));
+            const detail = typeof error.detail === 'string' ? error.detail : (error.detail || []).map?.(x => x.msg).join(', ');
+            throw Error(detail || 'Request failed (' + res.status + ')');
+        }
+        return image ? res.blob() : res.json();
+    }
+    async function perform(action) {
+        if (busy) return;
+        busy = true;
+        clearTimeout(refreshTimer);
+        const workspace = byId('workspace');
+        workspace.inert = true;
+        byId('open').inert = true;
+        try { await action(); }
+        catch (error) { message(error.message, true); }
+        finally {
+            workspace.inert = false;
+            byId('open').inert = false;
+            busy = false;
+            if (state?.jobs.some(j => ['queued', 'running', 'training'].includes(j.status)) &&
+                !document.getElementById('section-autolearn').style.display.match(/none/)) {
+                refreshTimer = setTimeout(() => perform(load), 5000);
+            }
+        }
+    }
+    function table(host, headers, rows, noData) {
+        host.replaceChildren();
+        if (!rows.length) { host.append(node('p', noData)); return; }
+        const el = node('table'); el.className = 'table';
+        const tr = el.createTHead().insertRow();
+        headers.forEach(h => tr.append(node('th', h)));
+        const body = el.createTBody();
+        rows.forEach(cells => {
+            const row = body.insertRow();
+            cells.forEach(value => {
+                const cell = row.insertCell();
+                if (value instanceof Node) cell.append(value);
+                else cell.textContent = value ?? empty;
+            });
+        });
+        host.append(el);
+    }
+    function options(select, items) {
+        const current = select.value;
+        select.replaceChildren(...items.map(([key, label]) => new Option(label, key)));
+        if (Array.from(select.options).some(o => o.value === current)) select.value = current;
+    }
+    function cleanupImages() {
+        generation++;
+        objectUrls.forEach(url => URL.revokeObjectURL(url));
+        objectUrls.clear();
+    }
+    async function thumbnail(id, img, epoch) {
+        try {
+            const blob = await request('images/' + encodeURIComponent(id), 'GET', null, true);
+            if (epoch !== generation) return;
+            const url = URL.createObjectURL(blob); objectUrls.add(url); img.src = url;
+        } catch { if (epoch === generation) img.alt += ' (unavailable)'; }
+    }
+    const kind = () => byId('kind').value;
+    function gallery() {
+        delete byId('gallery').dataset.signature;
+        cleanupImages();
+        const host = byId('gallery');
+        byId('variant').hidden = kind() !== 'candidate';
+        const items = kind() === 'symbol' ? state.symbols : state.candidates;
+        const symbols = new Map(state.symbols.map(s => [s.id, s]));
+        pageIndex = Math.max(0, Math.min(pageIndex, Math.ceil(items.length / 8) - 1));
+        host.replaceChildren();
+        for (const entry of items.slice(pageIndex * 8, pageIndex * 8 + 8)) {
+            const box = node('article'); box.className = 'al-entry';
+            const pictures = node('div'); pictures.className = 'al-pictures';
+            const refs = kind() === 'symbol' ? [[entry.id, 'Legend']] : [[entry.symbol_id, 'Legend'], [entry.id, 'Detection']];
+            for (const [id, title] of refs) {
+                if (!id) continue;
+                const fig = node('figure'), img = node('img');
+                img.alt = title; fig.append(img, node('figcaption', title)); pictures.append(fig);
+                thumbnail(id, img, generation);
+            }
+            const label = node('label');
+            const checkbox = node('input'); checkbox.type = 'checkbox'; checkbox.checked = selected.has(entry.id);
+            checkbox.onchange = () => {
+                if (checkbox.checked) selected.add(entry.id); else selected.delete(entry.id);
+                reviewControls();
+            };
+            label.append(checkbox, node('span', entry.description || symbols.get(entry.symbol_id)?.description || 'Unidentified symbol'));
+            const score = entry.score ?? entry.confidence;
+            box.append(pictures, label,
+                node('small', 'Class ' + (state.classes[entry.class_id] ?? 'unassigned')),
+                node('small', [entry.status, entry.method, Number.isFinite(score) ? 'score ' + score.toFixed(3) : '', 'p. ' + entry.page].filter(Boolean).join(' | ')));
+            host.append(box);
+        }
+        if (!items.length) host.append(node('p', 'No entries in this project.'));
+        const pager = byId('pagination'); pager.replaceChildren();
+        if (items.length > 8) {
+            const prev = addButton('Previous', () => { pageIndex--; gallery(); });
+            const next = addButton('Next', () => { pageIndex++; gallery(); });
+            prev.disabled = pageIndex === 0; next.disabled = (pageIndex + 1) * 8 >= items.length;
+            pager.append(prev, node('span', (pageIndex + 1) + ' / ' + Math.ceil(items.length / 8)), next);
+        }
+        reviewControls();
+    }
+    function reviewControls() {
+        const form = byId('review');
+        form.querySelector('[value=APPROVED]').disabled = !selected.size || !state.classes.length;
+        form.querySelector('[value=REJECTED]').disabled = !selected.size;
+    }
+    function drawModels() {
+        const metrics = ['map50', 'map50_95', 'precision', 'recall', 'count_wape'];
+        const rows = state.models.map(m => {
+            const action = node('div');
+            if (!m.active && m.gate?.eligible && m.baseline_id === state.active) {
+                action.append(addButton('Activate for project', () => mutate('models/' + m.id + '/activate', {})));
+            } else if (m.gate && !m.active) {
+                action.textContent = m.gate.reasons.join(', ') || 'Re-evaluation required';
+            }
+            const reference = m.baseline_metrics?.map50_95;
+            return [m.id, m.created, m.active ? 'Active' : m.origin,
+                ...metrics.map(metric => m.metrics?.[metric]?.toFixed(4) ?? empty),
+                reference?.toFixed(4) ?? empty, action];
+        });
+        byId('rollback').disabled = !state.can_rollback || !state.enabled;
+        table(byId('models'), ['Version', 'Created', 'State', 'mAP50', 'mAP50-95', 'Precision', 'Recall',
+            'Count WAPE', 'Baseline mAP50-95', 'Decision'], rows, 'No model versions recorded.');
+        const chart = byId('chart'); chart.replaceChildren();
+        const models = state.models.filter(m => Number.isFinite(m.metrics?.map50));
+        if (!models.length) return;
+        chart.className = 'al-performance';
+        chart.append(node('h3', 'mAP50 by version'));
+        for (const m of models) {
+            const row = node('div'), bar = node('meter');
+            bar.min = 0; bar.max = 1; bar.value = m.metrics.map50; bar.setAttribute('aria-label', 'mAP50');
+            row.append(node('span', m.id.slice(0, 10)), bar, node('span', m.metrics.map50.toFixed(3))); chart.append(row);
+        }
+    }
+    async function load() {
+        const data = await request('state');
+        state = data;
+        byId('workspace').hidden = false;
+        const policy = byId('policy');
+        if (!policy.dataset.dirty) {
+            for (const name of ['schedule_hours', 'min_new_symbols']) policy.elements[name].value = state[name];
+            for (const name of ['on_new_class', 'auto_promote']) policy.elements[name].checked = state[name];
+        }
+        const counts = new Map();
+        for (const item of state.candidates) {
+            if (['APPROVED', 'AUTO_ACCEPTED'].includes(item.status)) {
+                const name = state.classes[item.class_id];
+                counts.set(name, (counts.get(name) || 0) + 1);
+            }
+        }
+        byId('summary').textContent = state.symbols.length + ' references | ' + state.candidates.length +
+            ' proposals | ' + state.reviewed + ' reviewed | Accepted counts by class across imported drawings: ' +
+            (Array.from(counts, ([key, n]) => key + ' ' + n).join(', ') || 'none');
+        byId('project-title').textContent = 'Project ' + project;
+        byId('toggle').textContent = state.enabled ? 'Turn learning off' : 'Turn learning on';
+        const classText = byId('taxonomy').elements.classes;
+        if (classText !== document.activeElement && classText.dataset.dirty !== 'true') classText.value = state.classes.join('\n');
+        options(byId('review').elements.class_id, state.classes.map((name, i) => [String(i), i + ' | ' + name]));
+        table(byId('drawings'), ['Drawing', 'Revision', 'Pages', 'Actions', 'Extraction notes'], state.drawings.map(d => {
+            const actions = node('div'); actions.className = 'al-actions';
+            actions.append(addButton('Extract legends', () => mutate('drawings/' + d.id + '/extract', {regions: []})));
+            if (d.pages?.length) {
+                const page = node('select'); page.setAttribute('aria-label', 'Page of ' + d.name);
+                options(page, d.pages.map((p, i) => [String(i), 'Page ' + p.page]));
+                actions.append(addButton('Takeoff JSON', async () => {
+                    const takeoff = await request('drawings/' + d.id + '/takeoff');
+                    const link = node('a');
+                    link.href = URL.createObjectURL(new Blob([JSON.stringify(takeoff, null, 2)], {type:'application/json'}));
+                    link.download = d.id + '-takeoff.json';
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                }));
+                actions.append(page, addButton('Select region', () => region(d, d.pages[Number(page.value)])));
+            }
+            return [d.name, d.revision, d.pages?.length, actions, (d.warnings || []).join(' | ')];
+        }), 'No drawings imported.');
+        const visible = kind() === 'candidate' ? state.candidates : state.symbols;
+        const signature = JSON.stringify([project, kind(), pageIndex, visible.map(row => [row.id, row.version])]);
+        if (byId('gallery').dataset.signature !== signature) {
+            gallery();
+            byId('gallery').dataset.signature = signature;
+        } else reviewControls();
+        table(byId('datasets'), ['Dataset', 'Tiles', 'Size', 'Seed', 'Negative tiles', 'Instances by class'], state.datasets.map(d => [
+            d.id, d.count, d.size, d.seed, d.negatives,
+            Object.entries(d.distribution || {}).map(([id,n]) => (state.classes[id] ?? id) + ' (' + n + ')').join(', ')
+        ]), 'No generated datasets.');
+        options(byId('train').elements.dataset_id, state.datasets.map(d => [d.id, d.id]));
+        const compatible = state.corpora.filter(c => JSON.stringify(c.classes) === JSON.stringify(state.classes));
+        options(byId('train').elements.corpus_id, compatible.map(c => [c.id,
+            c.id.slice(0, 10) + (c.verified ? ' - verified' : ' - experimental')]));
+        byId('train').querySelector('button').disabled = !state.datasets.length || !compatible.length || !state.enabled;
+        byId('prerequisites').textContent = compatible.length ? 'Validation is separate from the protected test set.' :
+            'An operator must import an independent evaluation corpus with the current class IDs before training.';
+        const mem = x => x == null ? empty : (x / 1024 ** 3).toFixed(1) + ' GiB';
+        const r = state.resources || {};
+        byId('resources').textContent = [
+            'CPU cores ' + (r.cpu_count ?? empty), 'Available RAM ' + mem(r.ram_available_bytes),
+            'Disk free ' + mem(r.disk_free_bytes), 'GPU ' + (r.gpu || empty),
+            'CUDA ' + (r.cuda || empty), 'VRAM ' + mem(r.vram_bytes)
+        ].join(' | ');
+        table(byId('jobs'), ['Job', 'Operation', 'Status', 'Progress', 'Error', 'Controls'], state.jobs.map(j => {
+            const actions = node('div'); actions.className = 'al-actions';
+            const controls = j.status === 'paused' ? ['resume', 'cancel'] :
+                ['queued', 'running', 'training'].includes(j.status) ? ['pause', 'cancel'] : [];
+            for (const control of controls) actions.append(addButton(control, () => mutate('jobs/' + j.id + '/' + control, {})));
+            return [j.id, j.kind, j.status, j.progress == null ? empty : j.progress + '%', j.error, actions];
+        }), 'No queued jobs.');
+        drawModels();
+        table(byId('audit'), ['Time', 'Action', 'Details'], state.audit.map(e =>
+            [e.created || e.timestamp, e.action || e.event, typeof e.detail === 'object' ? JSON.stringify(e.detail) : e.detail]),
+            'No audit events.');
+    }
+    async function mutate(route, payload, method = 'POST') {
+        await request(route, method, payload);
+        await load();
+        message('Project updated.');
+    }
+    async function open() {
+        if (!byId('open').reportValidity()) return;
+        const next = byId('open').elements.project.value.trim();
+        if (next !== project) {
+            project = next; state = undefined; selected.clear(); pageIndex = 0;
+            delete byId('gallery').dataset.signature;
+            cleanupImages(); closeRegion(); byId('workspace').hidden = true;
+            byId('taxonomy').elements.classes.dataset.dirty = 'false';
+            delete byId('policy').dataset.dirty;
+            byId('import').reset();
+        }
+        await load(); message('Project loaded.');
+    }
+    window.openAutolearn = () => perform(open);
+    function onSubmit(id, action) {
+        byId(id).onsubmit = event => { event.preventDefault(); perform(() => action(event, byId(id))); };
+    }
+    onSubmit('open', open);
+    byId('policy').oninput = e => { e.currentTarget.dataset.dirty = 'true'; };
+    onSubmit('policy', async (_, form) => {
+        await mutate('settings', {enabled: state.enabled, classes: state.classes,
+            schedule_hours: Number(form.elements.schedule_hours.value),
+            min_new_symbols: Number(form.elements.min_new_symbols.value),
+            on_new_class: form.elements.on_new_class.checked, auto_promote: form.elements.auto_promote.checked}, 'PUT');
+        delete form.dataset.dirty;
+    });
+    byId('rollback').onclick = () => perform(() => mutate('rollback', {}));
+    byId('toggle').onclick = () => perform(() => mutate('settings', {enabled: !state.enabled, classes: state.classes}, 'PUT'));
+    byId('taxonomy').elements.classes.oninput = e => e.target.dataset.dirty = 'true';
+    onSubmit('taxonomy', async (_, form) => {
+        const classes = form.elements.classes.value.split(/\r?\n/).map(x => x.trim());
+        if (classes.some(x => !x) || new Set(classes).size !== classes.length) throw Error('Use unique, nonempty class names.');
+        if (state.classes.some((name, i) => classes[i] !== name)) throw Error('Preserve existing class IDs. Append new classes at the end.');
+        await mutate('settings', {enabled: state.enabled, classes}, 'PUT');
+        form.elements.classes.dataset.dirty = 'false';
+    });
+    onSubmit('import', async (_, form) => {
+        if (!form.elements.authorized.checked) throw Error('Training permission required.');
+        const data = new FormData(form); data.set('authorized', 'true');
+        await mutate('drawings', data); form.reset();
+    });
+    byId('kind').onchange = () => { byId('review').elements.variant.checked = false; selected.clear(); pageIndex = 0; gallery(); };
+    onSubmit('review', async (event, form) => {
+        const status = event.submitter.value;
+        const class_id = status === 'APPROVED' ? Number(form.elements.class_id.value) : null;
+        await mutate('review', {kind: kind(), ids: [...selected], status, class_id,
+            save_variant: kind() === 'candidate' && form.elements.variant.checked});
+        form.elements.variant.checked = false;
+        selected.clear(); gallery();
+    });
+    onSubmit('generate', (_, form) => mutate('generate', Object.fromEntries([...new FormData(form)].map(([k,v]) => [k, Number(v)]))));
+    onSubmit('train', (_, form) => mutate('train', {dataset_id: form.elements.dataset_id.value, epochs: Number(form.elements.epochs.value), corpus_id: form.elements.corpus_id.value, trials: Number(form.elements.trials.value)}));
+    let preview, start, end, drawing, selectedPage;
+    const canvas = byId('canvas'), ctx = canvas.getContext('2d');
+    function closeRegion() {
+        preview?.close(); preview = start = end = drawing = selectedPage = undefined;
+        canvas.width = canvas.height = 1; byId('region-panel').hidden = true;
+    }
+    async function region(d, page) {
+        closeRegion();
+        preview = await createImageBitmap(await request('images/' + page.id, 'GET', null, true));
+        byId('description').value = '';
+        drawing = d; selectedPage = page;
+        canvas.width = preview.width; canvas.height = preview.height;
+        ctx.drawImage(preview, 0, 0);
+        byId('apply-region').disabled = true; byId('region-panel').hidden = false;
+        byId('region-panel').scrollIntoView({block: 'start'});
+    }
+    function point(e) {
+        const box = canvas.getBoundingClientRect(), clamp = x => Math.max(0, Math.min(1, x));
+        return [clamp((e.clientX - box.left) / box.width), clamp((e.clientY - box.top) / box.height)];
+    }
+    canvas.onpointerdown = e => {
+        canvas.setPointerCapture(e.pointerId); start = end = point(e); byId('apply-region').disabled = true;
+    };
+    function drawSelection(e) {
+        end = point(e); ctx.drawImage(preview, 0, 0);
+        ctx.strokeStyle = '#1952cf'; ctx.lineWidth = Math.max(2, canvas.width / 450);
+        ctx.strokeRect(start[0] * canvas.width, start[1] * canvas.height,
+            (end[0]-start[0])*canvas.width, (end[1]-start[1])*canvas.height);
+    }
+    canvas.onpointermove = e => { if (canvas.hasPointerCapture(e.pointerId)) drawSelection(e); };
+    canvas.onpointerup = e => {
+        if (!canvas.hasPointerCapture(e.pointerId)) return;
+        drawSelection(e); canvas.releasePointerCapture(e.pointerId);
+        byId('apply-region').disabled = start[0] === end[0] || start[1] === end[1];
+    };
+    byId('close-region').onclick = closeRegion;
+    byId('apply-region').onclick = () => perform(async () => {
+        const [x0,y0,x1,y1] = selectedPage.extent;
+        const map = ([x,y]) => [x0 + x*(x1-x0),
+            selectedPage.coordinate_system === 'cad_world' ? y1 - y*(y1-y0) : y0 + y*(y1-y0)];
+        const [a,b] = [map(start), map(end)];
+        const bbox = [Math.min(a[0],b[0]), Math.min(a[1],b[1]), Math.max(a[0],b[0]), Math.max(a[1],b[1])];
+        const row = {page: selectedPage.page, bbox};
+        if (byId('region-type').value === 'exclude') row.kind = 'exclude';
+        else {
+            row.description = byId('description').value.trim();
+            if (!row.description) throw Error('Enter the symbol description.');
+        }
+        await mutate('drawings/' + drawing.id + '/extract', {regions:[row]});
+        closeRegion();
+    });
+})();
+

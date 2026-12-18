@@ -245,7 +245,12 @@
             
             try {
                 // Get reCAPTCHA token
-                const recaptchaToken = await grecaptcha.execute('__RECAPTCHA_SITE_KEY__', {action: 'login'});
+                // Only a loopback development server can accept a missing site key.
+                // The API still verifies the token whenever RECAPTCHA_ENABLED is true.
+                const siteKey = '__RECAPTCHA_SITE_KEY__';
+                const local = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+                const recaptchaToken = local && siteKey.startsWith('__')
+                    ? '' : await grecaptcha.execute(siteKey, {action: 'login'});
                 
                 const data = {
                     email: formData.get('email'),

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import List, Dict, Optional
 import os
 import shutil
+import threading
+from autolearn.registry import sha256
 import json
 from datetime import datetime
 
@@ -16,7 +18,10 @@ class ModelRegistry:
     
     def __init__(self):
         """Initialize model registry"""
-        self.models_dir = Path("/app/models")
+        self.models_dir = Path(os.getenv("MODELS_DIR", "/app/models"))
+        self.candidates = Path(os.getenv("TRAINING_DIR", "/app/training")) / "candidates"
+        self.candidates.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.registry_file = self.models_dir / "registry.json"
         self.models = {}
@@ -33,7 +38,8 @@ class ModelRegistry:
         model_path: Path,
         dataset_name: str,
         classes: List[str],
-        metrics: Dict[str, float]
+        metrics: Dict[str, float],
+        dataset_id: Optional[str] = None
     ) -> str:
         """
         Save trained model to registry
@@ -52,14 +58,14 @@ class ModelRegistry:
         model_id = training_job_id  # Use job ID as model ID
         
         # Copy model to registry
-        dest_path = self.models_dir / f"{model_id}.pt"
-        shutil.copy(model_path, dest_path)
+        dest_path = self._copy_candidate(model_path, model_id)
         
         # Save metadata
         model_info = {
             "model_id": model_id,
             "name": f"{dataset_name}_model",
             "dataset_name": dataset_name,
+            "dataset_id": dataset_id,
             "classes": classes,
             "num_classes": len(classes),
             "metrics": metrics,
@@ -68,16 +74,7 @@ class ModelRegistry:
             "path": str(dest_path)
         }
         
-        self.models[model_id] = model_info
-        
-        # Save registry
-        self._save_registry()
-        
-        self._register_in_db(model_info)
-        
-        print(f"💾 Saved model: {model_id}")
-        print(f"📊 mAP50: {metrics.get('mAP50', 0):.3f}")
-        
+        self._record(model_info)
         return model_id
     
     
@@ -113,22 +110,15 @@ class ModelRegistry:
         if model_id not in self.models:
             return False
         
-        # Delete model file
-        model_path = Path(self.models[model_id]['path'])
-        if model_path.exists():
-            model_path.unlink()
-        
-        # Remove from registry
-        del self.models[model_id]
-        
-        # Save registry
-        self._save_registry()
-        
-        print(f"🗑️  Deleted model: {model_id}")
-        
+        model_path = Path(self.models[model_id]["path"])
+        if model_path.resolve().parent != self.candidates.resolve() or (self.models_dir / (model_id + ".pt")).exists():
+            raise ValueError("Global and historical checkpoints are protected")
+        with self.lock:
+            del self.models[model_id]
+            self._save_registry()
+            model_path.unlink(missing_ok=True)
         return True
-    
-    
+
     async def load_models(self):
         """Load models from registry file"""
         
@@ -146,82 +136,72 @@ class ModelRegistry:
                 if not model_path.exists():
                     missing.append(model_id)
             
-            # Remove missing models
+            # Missing mounts are not evidence of deletion. Leave the index intact.
             for model_id in missing:
-                print(f"⚠️  Model file missing: {model_id}")
-                del self.models[model_id]
-            
-            if missing:
-                self._save_registry()
-            
-            print(f"📚 Loaded {len(self.models)} models from registry")
-            
-        except Exception as e:
-            print(f"⚠️  Error loading registry: {e}")
-            self.models = {}
-    
-    
+                print(f"Unavailable checkpoint {model_id}")
+        except (OSError, ValueError) as error:
+            raise RuntimeError("Cannot read registry") from error
+
+    def _copy_candidate(self, source, model_id):
+        destination = self.candidates / (model_id + ".pt")
+        with self.lock:
+            if destination.exists():
+                if sha256(source) == sha256(destination):
+                    return destination
+                raise ValueError("Refusing to replace a checkpoint")
+            staged = destination.with_suffix(".tmp")
+            try:
+                shutil.copyfile(source, staged)
+                os.link(staged, destination)
+            finally:
+                staged.unlink(missing_ok=True)
+        return destination
+
+    def _record(self, model):
+        with self.lock:
+            model["sha256"] = sha256(model["path"])
+            self.models[model["model_id"]] = model
+            self._save_registry()
+
     def _save_registry(self):
-        """Save registry to disk"""
+        """Commit metadata atomically. Unapproved candidates remain outside /app/models."""
+        with self.lock:
+            temp = self.registry_file.with_suffix(".tmp")
+            temp.write_text(json.dumps(self.models, indent=2, allow_nan=False), encoding="utf-8")
+            temp.replace(self.registry_file)
 
-        with open(self.registry_file, 'w') as f:
-            json.dump(self.models, f, indent=2)
+    def checkpoints(self, dataset_id, classes):
+        """Use the best same-dataset fit and trusted legacy global detectors."""
+        from training_deployment import current_default
 
+        with self.lock:
+            ranked = sorted(self.models.values(),
+                            key=lambda m: m.get("metrics", {}).get("mAP50-95", -1),
+                            reverse=True)
+        preferred = []
+        legacy = []
+        for record in ranked:
+            if record["classes"] != classes:
+                continue
+            path = Path(record["path"])
+            if not path.is_file():
+                continue
+            if record.get("sha256") and sha256(path) != record["sha256"]:
+                raise ValueError("Registry checkpoint checksum mismatch")
+            if record.get("dataset_id") == dataset_id:
+                preferred.append(path)
+            elif path.resolve().parent == self.models_dir.resolve():
+                legacy.append(path)
+        if os.getenv("DATABASE_URL"):
+            active = current_default()
+            if active["deployed"] and active["deployed_model"]["classes"] == classes:
+                path = Path(active["deployment_path"])
+                if (path.resolve().parent != self.models_dir.resolve() or path.is_symlink()
+                        or path.suffix.lower() != ".pt"):
+                    raise ValueError("Active checkpoint must be local to the model directory")
+                preferred.insert(0, path)
+        return list(dict.fromkeys(preferred + legacy + [self.models_dir / "best.pt"]))
 
-    def _register_in_db(self, model_info: Dict):
-        """
-        Mirror the model into the `models` table of the database.
-
-        registry.json is this service's own bookkeeping; the detection backend
-        reads the database instead, both to list models and to resolve the
-        default. Without this every upload needed a hand-written INSERT before
-        the model showed up anywhere, and a forgotten one left the picker
-        claiming the model had no classes.
-
-        A failure here does not fail the upload: the weights and registry.json
-        are already written, and the row can be added later.
-        """
-
-        database_url = os.getenv("DATABASE_URL")
-        if not database_url:
-            print("ℹ️  DATABASE_URL not set: model saved to registry.json only")
-            return
-
-        try:
-            import psycopg2
-
-            with psycopg2.connect(database_url) as conn:
-                with conn.cursor() as cursor:
-                    cursor.execute("""
-                        INSERT INTO models (name, display_name, description, file_path,
-                                            file_size, model_type, is_active, is_public,
-                                            accuracy_metrics, supported_classes)
-                        VALUES (%s, %s, %s, %s, %s, %s, true, false, %s::jsonb, %s::jsonb)
-                        ON CONFLICT (name) DO UPDATE SET
-                            display_name = EXCLUDED.display_name,
-                            description = EXCLUDED.description,
-                            file_path = EXCLUDED.file_path,
-                            file_size = EXCLUDED.file_size,
-                            accuracy_metrics = EXCLUDED.accuracy_metrics,
-                            supported_classes = EXCLUDED.supported_classes,
-                            is_active = true,
-                            updated_at = now()
-                    """, (
-                        model_info['model_id'],
-                        model_info.get('name') or model_info['model_id'],
-                        model_info.get('description', ''),
-                        model_info['path'],
-                        int(Path(model_info['path']).stat().st_size),
-                        model_info.get('model_type', 'yolo11'),
-                        json.dumps(model_info.get('metrics', {})),
-                        json.dumps(model_info.get('classes', [])),
-                    ))
-            print(f"🗄️  Registered in database: {model_info['model_id']}")
-        except Exception as e:
-            print(f"⚠️  Could not register in database ({e}); "
-                  f"the model is usable but will not appear in the picker")
-    
-    
     async def get_best_model(self, metric: str = 'mAP50') -> Optional[Dict]:
         """Get best model by metric"""
         
@@ -284,20 +264,14 @@ class ModelRegistry:
             raise ValueError(f"Invalid model file: {validation['error']}")
         
         # Generate model ID
-        model_id = str(uuid.uuid4())[:8]
+        model_id = str(uuid.uuid4())
         
         # Copy model to registry
-        dest_path = self.models_dir / f"{model_id}.pt"
-        shutil.copy(model_file, dest_path)
-        
-        # Extract metrics from validation if available
-        metrics = {
-            "mAP50": 0.0,  # Unknown for uploaded models
-            "mAP50-95": 0.0,
-            "precision": 0.0,
-            "recall": 0.0
-        }
-        
+        if validation["model_info"]["classes"] != classes:
+            raise ValueError("Declared classes must match the detector in canonical order")
+        dest_path = self._copy_candidate(model_file, model_id)
+        metrics = {}  # Uploaded checkpoints have no measured evaluation yet.
+
         # Add model info from validation
         if 'model_info' in validation:
             model_type = validation['model_info'].get('model_type', model_type)
@@ -318,17 +292,7 @@ class ModelRegistry:
             "model_type": model_type
         }
         
-        self.models[model_id] = model_info
-        
-        # Save registry
-        self._save_registry()
-        
-        self._register_in_db(model_info)
-        
-        print(f"📤 Uploaded model: {name} ({model_id})")
-        print(f"📦 Size: {model_info['size_mb']:.1f} MB")
-        print(f"📋 Classes: {len(classes)}")
-        
+        self._record(model_info)
         return model_id
     
     
@@ -370,45 +334,22 @@ class ModelRegistry:
             result['error'] = f"File too large: {size_mb:.1f} MB (max 500 MB)"
             return result
         
-        # Try to load model with PyTorch
-        try:
-            import torch
-            
-            # Load model
-            model = torch.load(model_path, map_location='cpu')
-            
-            # Check if it's a YOLO model (has expected structure)
-            if isinstance(model, dict):
-                # Standard YOLO checkpoint format
-                if 'model' in model:
-                    result['model_info']['has_model'] = True
-                if 'epoch' in model:
-                    result['model_info']['epoch'] = model['epoch']
-                if model.get('best_fitness') is not None:
-                    # ultralytics 8.4 deja best_fitness a None en best.pt tras
-                    # el strip del optimizador; float(None) rompía la subida
-                    result['model_info']['best_fitness'] = float(model['best_fitness'])
-                
-                result['valid'] = True
-                result['model_info']['format'] = 'checkpoint'
-                result['model_info']['size_mb'] = size_mb
-                
-            else:
-                # Direct model object (also valid)
-                result['valid'] = True
-                result['model_info']['format'] = 'model'
-                result['model_info']['size_mb'] = size_mb
-            
-            # Try to detect model type
-            result['model_info']['model_type'] = 'yolo11'  # Default assumption
-            
-        except Exception as e:
-            result['error'] = f"Failed to load model: {str(e)}"
+        # YOLO checkpoints contain pickled objects. An API key alone cannot
+        # authorize deserializing arbitrary uploads on the training worker.
+        trusted = {value.strip().lower() for value in
+                   os.getenv("TRAINING_TRUSTED_UPLOAD_SHA256", "").split(",")}
+        if sha256(model_path) not in trusted:
+            result["error"] = "Checkpoint hash is not in TRAINING_TRUSTED_UPLOAD_SHA256"
             return result
-        
+        from training_engine import YOLO
+        model = YOLO(str(model_path))
+        if model.task != "detect":
+            result["error"] = "Expected a detection checkpoint"
+            return result
+        result["model_info"]["classes"] = [model.names[i] for i in range(len(model.names))]
+        result["valid"] = True
         return result
-    
-    
+
     async def update_model_info(
         self,
         model_id: str,
@@ -432,16 +373,15 @@ class ModelRegistry:
         if model_id not in self.models:
             return False
         
+        if classes and classes != self.models[model_id]["classes"]:
+            raise ValueError("Canonical class IDs are immutable")
+
         # Update fields
         if name:
             self.models[model_id]['name'] = name
         
         if description:
             self.models[model_id]['description'] = description
-        
-        if classes:
-            self.models[model_id]['classes'] = classes
-            self.models[model_id]['num_classes'] = len(classes)
         
         # Save registry
         self._save_registry()

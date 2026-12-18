@@ -8,6 +8,8 @@
     <title>Admin Dashboard - MEPdetect</title>
     <link rel="stylesheet" href="/css/mepdetect.css?v=2">
     <link rel="stylesheet" href="/css/app.css?v=2">
+    <link rel="stylesheet" href="/css/autolearn.css?v=2">
+    <script src="/js/autolearn.js?v=2" defer></script>
     <script src="/assets/branding.js?v=2"></script>
     <script src="/js/apply-branding.js" defer></script>
 </head>
@@ -28,6 +30,7 @@
         <div class="nav-item" onclick="showSection('revenue', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1v22M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><span class="nav-text">Revenue</span></div>
         <div class="nav-item" onclick="showSection('usage', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15l4-6 3 4 5-8"/></svg><span class="nav-text">Usage Stats</span></div>
         <div class="nav-item" onclick="showSection('models', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg><span class="nav-text">Models</span></div>
+        <button class="nav-item al-nav" onclick="showSection('autolearn', event)" title="Autonomous Learning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M14 6h3a1 1 0 0 1 1 1v4M6 14v3a1 1 0 0 0 1 1h4"/></svg><span class="nav-text">Autonomous Learning</span></button>
         <div class="nav-item" onclick="showSection('messages', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 6-10 7L2 6"/></svg><span class="nav-text">Messages</span></div>
     </div>
 
@@ -61,6 +64,94 @@
                     <div class="stat-value" id="apiCalls">0</div>
                     <div class="stat-label">API Calls (30d)</div>
                 </div>
+            </div>
+        </div>
+
+        <div id="section-autolearn" style="display:none">
+            <h1>Autonomous Learning</h1>
+            <div class="section al-project">
+                <form id="al-open" class="al-row">
+                    <label>Project ID<input name="project" value="default" pattern="[a-zA-Z0-9][a-zA-Z0-9_\x2d]{0,63}" required maxlength="64"></label>
+                    <button class="btn btn-primary">Open project</button>
+                </form>
+                <span id="al-status" role="status" aria-live="polite"></span>
+            </div>
+            <div id="al-workspace" hidden>
+                <div class="section">
+                    <div class="section-header"><h2 class="section-title" id="al-project-title"></h2><button type="button" class="btn btn-sm btn-primary" id="al-toggle"></button></div>
+                    <p>Only drawings authorized for this private project can be used here. Global weights stay separate.</p>
+                    <details><summary>Schedule and quality controls</summary>
+                        <form class="al-row" id="al-policy">
+                            <label>Hours between runs<input type="number" name="schedule_hours" min="0" max="8760" required></label>
+                            <label>New approved templates<input type="number" name="min_new_symbols" min="0" max="100000" required></label>
+                            <label class="al-consent"><input type="checkbox" name="on_new_class">Run when a new class is approved</label>
+                            <label class="al-consent"><input type="checkbox" name="auto_promote">Activate passing candidates for this project automatically</label>
+                            <button class="btn btn-primary">Save controls</button>
+                        </form>
+                        <p>Zero disables a trigger. Runs require approved templates and a matching evaluation corpus. All classes are protected by default.</p>
+                    </details>
+                    <details><summary>Canonical class IDs</summary>
+                        <form id="al-taxonomy"><label>One class per line, starting at ID 0<textarea name="classes" rows="5" required></textarea></label>
+                        <button class="btn btn-primary">Save classes</button></form></details>
+                </div>
+                <div class="section">
+                    <h2 class="section-title">Training drawings</h2>
+                    <form class="al-row" id="al-import">
+                        <label>Local drawing<input type="file" name="file" accept=".pdf,.dxf,.png,.jpg,.jpeg,.tif,.tiff" required></label>
+                        <label>Revision<input name="revision" maxlength="100"></label>
+                        <label class="al-consent"><input type="checkbox" name="authorized" required>I have permission to train a private model for this project using this drawing.</label>
+                        <button class="btn btn-primary">Import drawing</button>
+                    </form>
+                    <div id="al-drawings" class="al-table"></div>
+                </div>
+                <div class="section" id="al-region-panel" hidden>
+                    <h2 class="section-title">Select legend region</h2>
+                    <p>Drag around one symbol without its label, or mark an area to exclude from counting.</p>
+                    <div class="al-preview"><canvas id="al-canvas" aria-label="Drawing page for legend region selection"></canvas></div>
+                    <div class="al-row">
+                        <label>Region<select id="al-region-type"><option value="symbol">Reference</option><option value="exclude">Exclude</option></select></label>
+                        <label>Description<input id="al-description" maxlength="512"></label>
+                        <button class="btn btn-primary" id="al-apply-region" disabled>Extract selected region</button><button class="btn" id="al-close-region">Close</button></div>
+                </div>
+                <div class="section">
+                    <div class="section-header"><h2 class="section-title">Symbol library and review</h2>
+                        <select id="al-kind" aria-label="Review collection"><option value="symbol">Legend symbols</option><option value="candidate">Detected examples</option></select></div>
+                    <p id="al-summary"></p>
+                    <div id="al-gallery"></div>
+                    <div class="al-row" id="al-pagination"></div>
+                    <form id="al-review" class="al-row">
+                        <label>Canonical class<select name="class_id"></select></label>
+                        <label class="al-consent" id="al-variant" hidden><input type="checkbox" name="variant">Save clean crops as project references</label>
+                        <button name="decision" value="APPROVED" class="btn btn-primary">Approve selected</button>
+                        <button name="decision" value="REJECTED" class="btn btn-danger">Reject selected</button>
+                    </form>
+                </div>
+                <div class="section">
+                    <h2 class="section-title">Datasets and training</h2>
+                    <form class="al-row" id="al-generate">
+                        <label>Tiles<input type="number" min="1" max="100000" value="100" name="count" required></label>
+                        <label>Tile size<select name="size"><option>640</option><option selected>1024</option><option>1280</option><option>1536</option></select></label>
+                        <label>Seed<input type="number" min="0" max="2147483647" value="42" name="seed" required></label>
+                        <button class="btn btn-primary">Generate dataset</button>
+                    </form>
+                    <div id="al-datasets" class="al-table"></div>
+                    <form class="al-row" id="al-train">
+                        <label>Dataset<select name="dataset_id" required></select></label>
+                        <label>Evaluation corpus<select name="corpus_id" required></select></label>
+                        <label>Epochs<input type="number" name="epochs" value="1" min="1" max="300" required></label>
+                        <label>Trials<input type="number" name="trials" value="1" min="1" max="5" required></label>
+                        <button class="btn btn-primary">Train candidate</button>
+                    </form>
+                    <p id="al-prerequisites"></p>
+                    <h3>Worker resources</h3><div id="al-resources"></div>
+                    <h3>Job history</h3><div id="al-jobs" class="al-table"></div>
+                </div>
+                <div class="section">
+                    <h2 class="section-title">Model comparison and version history</h2><div id="al-models" class="al-table"></div>
+                    <div id="al-chart"></div>
+                    <button type="button" class="btn btn-sm" id="al-rollback">Restore previous project model</button>
+                </div>
+                <div class="section"><h2 class="section-title">Audit log</h2><div id="al-audit" class="al-table"></div></div>
             </div>
         </div>
 
@@ -751,7 +842,9 @@
     </div>
 
     <script>
-        const API_BASE = 'https://mepdetect.com';
+        const API_BASE = window.location.port === '8090'
+            ? window.location.protocol + '//' + window.location.hostname + ':8093'
+            : window.location.origin;
         let authToken = localStorage.getItem('authToken');
         let allUsers = [];
         let allModels = [];
@@ -1046,7 +1139,7 @@
                     progressDiv.style.display = 'none';
                 });
                 
-                xhr.open('POST', 'https://mepdetect.com/admin/models/upload');
+                xhr.open('POST', API_BASE + '/admin/models/upload');
                 xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
                 xhr.send(formData);
                 
@@ -1515,7 +1608,7 @@
             }
             document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
             if (event && event.target) {
-                event.target.classList.add('active');
+                event.currentTarget.classList.add('active');
             }
             
             // Load section-specific data
@@ -1524,6 +1617,7 @@
             if (section === 'usage') loadUsageStats();
             if (section === 'models') loadModels();
             if (section === 'messages') loadMessages();
+            if (section === 'autolearn') window.openAutolearn();
         }
 
         function logout() {

@@ -1,0 +1,12 @@
+# Send only application inputs. Keep local secrets and runtime data out of the build.
+**
+!requirements-user-api.txt
+!user_api.py
+!auth.py
+!autolearn_gateway.py
+!db_models.py
+!google_oauth.py
+!admin_tools.py
+!admin_dashboard.html
+!user_dashboard.html
+!migrations/001_model_registry.sql

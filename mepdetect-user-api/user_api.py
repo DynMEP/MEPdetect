@@ -16,6 +16,9 @@ from datetime import datetime, timedelta
 import stripe
 import httpx
 import os
+import re
+import json
+import hashlib
 import secrets
 import shutil
 from pathlib import Path
@@ -29,6 +32,7 @@ import time
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+from autolearn_gateway import router as autolearn_gateway
 from db_models import Base, User, Subscription, Order, UsageLog, CustomModel, ContactMessage, UserRole, SubscriptionStatus
 from auth import (
     hash_password, verify_password, create_access_token, create_refresh_token,
@@ -48,7 +52,7 @@ warnings.filterwarnings("ignore", message=".*model_type.*conflict.*protected nam
 DATABASE_URL = os.environ["DATABASE_URL"]
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-MODELS_DIR = Path("/app/models")
+MODELS_DIR = Path(os.getenv("MODELS_DIR", "/app/models"))
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Email Configuration (add to environment variables)
@@ -213,6 +217,9 @@ def _bootstrap_database_schema() -> None:
                 else:
                     raise
 
+            migration = Path(__file__).parent / "migrations" / "001_model_registry.sql"
+            conn.execute(text(migration.read_text(encoding="utf8")))
+            conn.commit()
             inspector = inspect(engine)
             existing_columns = [col["name"] for col in inspector.get_columns("users")]
             migrations_needed.clear()
@@ -311,6 +318,8 @@ RECAPTCHA_MIN_SCORE = float(os.getenv("RECAPTCHA_MIN_SCORE", "0.5"))
 RECAPTCHA_ENABLED = os.getenv("RECAPTCHA_ENABLED", "true").lower() == "true"
 
 app = FastAPI(title="MEPdetect User Management API", version="1.0.0")
+
+app.include_router(autolearn_gateway)
 
 # CORS
 _cors_origins = [
@@ -566,7 +575,8 @@ class ModelBase(BaseModel):
     training_data_info: Optional[str] = None
 
 class ModelCreate(ModelBase):
-    pass
+    # The admin scanner sends this in JSON. Older clients use the query parameter.
+    file_path: Optional[str] = None
 
 class ModelUpdate(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
@@ -2144,31 +2154,64 @@ async def scan_models_directory(db: Session = Depends(get_db)):
     }
 
 
+def _lock_model_registry(db: Session) -> None:
+    # Same transaction lock as training_deployment.deploy_global. Also covers
+    # newly inserted aliases that would be missed by a per-row lock.
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("LOCK TABLE models IN SHARE ROW EXCLUSIVE MODE"))
+
+
+def _canonical_checkpoint(name: str, file_path: str) -> Path:
+    if (not file_path or not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}", name)
+            or name.casefold() == "best"):
+        raise HTTPException(400, "Missing checkpoint path or invalid or reserved model name")
+    expected = MODELS_DIR.resolve() / (name + ".pt")
+    source = Path(file_path)
+    if source.name != expected.name or source.absolute() != expected:
+        raise HTTPException(400, "Model ID must match its checkpoint in the registry directory")
+    if source.is_symlink() or source.resolve() != expected:
+        raise HTTPException(409, "Linked checkpoints cannot be managed here")
+    return expected
+
+
+def _ensure_unshared_checkpoint(db: Session, path: Path, exclude_id: Optional[int] = None) -> None:
+    # Include inactive rows and legacy names. Resolve existing aliases, including
+    # hard links whose paths differ even after normalization.
+    for row in db.execute(text("SELECT id, file_path FROM models")):
+        if row.id == exclude_id:
+            continue
+        other = Path(row.file_path)
+        try:
+            if other.resolve() == path or (path.is_file() and other.is_file() and path.samefile(other)):
+                raise HTTPException(409, "Checkpoint is referenced by another registry entry")
+        except (OSError, RuntimeError, ValueError):
+            raise HTTPException(409, "Cannot verify registry checkpoint references") from None
+
+
 @app.post("/admin/models/register", dependencies=[Depends(require_admin)])
 async def register_existing_model(
-    file_path: str,
     model: ModelCreate,
+    file_path: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Register an existing model file in the database"""
-    
-    # Verify file exists
-    if not os.path.exists(file_path):
+    """Register an existing model file in the database."""
+    if file_path is not None and model.file_path is not None and file_path != model.file_path:
+        raise HTTPException(400, "Conflicting checkpoint paths")
+    _lock_model_registry(db)
+    source = _canonical_checkpoint(model.name, file_path or model.file_path)
+    if not source.is_file():
         raise HTTPException(status_code=404, detail="Model file not found")
-    
-    # Check if model name already exists
+
     existing = db.execute(
         text("SELECT id FROM models WHERE name = :name"),
         {"name": model.name}
     ).first()
-    
     if existing:
         raise HTTPException(status_code=400, detail="Model with this name already exists")
-    
-    # Get file size
-    file_size = os.path.getsize(file_path)
-    
+    _ensure_unshared_checkpoint(db, source)
+    file_size = source.stat().st_size
+
     # Insert model
     result = db.execute(text("""
         INSERT INTO models (
@@ -2176,14 +2219,14 @@ async def register_existing_model(
             version, model_type, is_public, uploaded_by, supported_classes
         ) VALUES (
             :name, :display_name, :description, :file_path, :file_size,
-            :version, :model_type, :is_public, :uploaded_by, :supported_classes::jsonb
+            :version, :model_type, :is_public, :uploaded_by, CAST(:supported_classes AS jsonb)
         )
         RETURNING id, name, display_name, is_default, is_active
     """), {
         "name": model.name,
         "display_name": model.display_name,
         "description": model.description,
-        "file_path": file_path,
+        "file_path": str(source),
         "file_size": file_size,
         "version": model.version,
         "model_type": model.model_type,
@@ -2192,8 +2235,8 @@ async def register_existing_model(
         "supported_classes": json.dumps(model.supported_classes)
     })
     
-    db.commit()
     row = result.first()
+    db.commit()
     
     return {
         "id": row.id,
@@ -2228,6 +2271,14 @@ async def update_model(
         updates.append("version = :version")
         params["version"] = model.version
     
+    _lock_model_registry(db)
+    is_default_row = db.execute(
+        text("SELECT 1 FROM models WHERE id=:id AND is_default"), {"id": model_id}
+    ).first()
+    if model.is_active is False and is_default_row:
+        raise HTTPException(409, "Cannot disable the current default")
+    if model.is_public is False and is_default_row:
+        raise HTTPException(409, "The global default must stay public")
     if model.is_active is not None:
         updates.append("is_active = :is_active")
         params["is_active"] = model.is_active
@@ -2237,7 +2288,7 @@ async def update_model(
         params["is_public"] = model.is_public
     
     if model.supported_classes is not None:
-        updates.append("supported_classes = :supported_classes::jsonb")
+        updates.append("supported_classes = CAST(:supported_classes AS jsonb)")
         params["supported_classes"] = json.dumps(model.supported_classes)
     
     if model.training_data_info is not None:
@@ -2246,9 +2297,7 @@ async def update_model(
     
     # Handle default flag specially
     if model.is_default is not None and model.is_default:
-        # Unset all other defaults first
-        db.execute(text("UPDATE models SET is_default = false WHERE is_default = true"))
-        updates.append("is_default = true")
+        raise HTTPException(409, "Use set-default (validated promotion) or rollback")
     
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
@@ -2298,23 +2347,119 @@ async def set_default_model(
     if not model.is_active:
         raise HTTPException(status_code=400, detail="Cannot set inactive model as default")
     
-    # Unset all other defaults
-    db.execute(text("UPDATE models SET is_default = false WHERE is_default = true"))
-    
-    # Set this model as default
-    db.execute(
-        text("UPDATE models SET is_default = true, updated_at = NOW() WHERE id = :model_id"),
-        {"model_id": model_id}
-    )
-    
-    db.commit()
-    
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", model.name):
+        raise HTTPException(409, "Unsupported registry identifier")
+    key = os.getenv("TRAINING_API_KEY")
+    if not key:
+        raise HTTPException(503, "Training connection is not configured")
+    base = os.getenv("TRAINING_API_URL", "http://training-api:8000").rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=90, trust_env=False) as client:
+            result = await client.post(f"{base}/api/models/{model.name}/deploy",
+                                       headers={"X-API-Key": key})
+    except httpx.RequestError:
+        raise HTTPException(503, "Training service unavailable")
+    if result.status_code != 200:
+        raise HTTPException(409, "Activation requires a trusted comparison against the current "
+                                 "model. To restore an earlier default, use rollback.")
+    try:
+        deployed = result.json()
+    except ValueError:
+        deployed = {}
     return {
         "id": model.id,
         "name": model.name,
         "display_name": model.display_name,
         "is_default": True,
+        # "beat champion", or "bootstrap, no champion" for the first default.
+        "gate": deployed.get("gate"),
+        "previous_model_id": deployed.get("previous_model_id"),
         "message": f"{model.display_name} is now the default model"
+    }
+
+
+class ModelRollback(BaseModel):
+    # Required, so that every forced default change says why in the audit.
+    reason: str
+
+
+ROLLBACK_GATE = "rollback, no champion comparison"
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@app.post("/admin/models/{model_id}/rollback", dependencies=[Depends(require_admin)])
+async def rollback_default_model(
+    model_id: int,
+    rollback: ModelRollback,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Make a previously deployed model the global default again.
+
+    Skips the beat-the-champion gate on purpose: this is the way back from a
+    bad promotion. It is explicit (own endpoint, required reason), audited in
+    model_deployments, and runs under the same table lock as a deployment.
+    """
+    reason = (rollback.reason or "").strip()
+    if len(reason) < 10:
+        raise HTTPException(400, "A rollback needs a reason of at least 10 characters")
+    _lock_model_registry(db)
+    model = db.execute(
+        text("""SELECT id, name, display_name, file_path, file_sha256, is_default, is_active
+                FROM models WHERE id = :model_id"""),
+        {"model_id": model_id}
+    ).first()
+    if not model:
+        raise HTTPException(status_code=404, detail="Model not found")
+    # Registry-known means it was the global default before: deployed by the
+    # training service, rolled back to, or the default when auditing began.
+    if not db.execute(
+        text("SELECT 1 FROM model_deployments WHERE model_name = :name LIMIT 1"),
+        {"name": model.name}
+    ).first():
+        raise HTTPException(409, "Only a previously deployed default can be rolled back to")
+    source = _canonical_checkpoint(model.name, model.file_path)
+    if not source.is_file():
+        raise HTTPException(status_code=404, detail="Model file not found")
+    digest = _file_sha256(source)
+    hash_verified = bool(model.file_sha256)
+    if hash_verified and model.file_sha256 != digest:
+        raise HTTPException(409, "Checkpoint changed since it was deployed")
+    previous = db.execute(
+        text("SELECT name FROM models WHERE is_default AND is_active AND id <> :id"),
+        {"id": model.id}
+    ).first()
+    db.execute(text("""UPDATE models SET is_default = false, updated_at = CURRENT_TIMESTAMP
+                       WHERE is_default AND id <> :id"""), {"id": model.id})
+    # The global default is what every tenant runs, so it is always public.
+    db.execute(text("""UPDATE models SET is_default = true, is_active = true, is_public = true,
+                       file_sha256 = :digest, updated_at = CURRENT_TIMESTAMP
+                       WHERE id = :id"""), {"id": model.id, "digest": digest})
+    db.execute(text("""INSERT INTO model_deployments
+                       (model_name, action, gate, previous_model, file_sha256, reason, actor)
+                       VALUES (:name, 'rollback', :gate, :previous, :digest, :reason, :actor)"""),
+               {"name": model.name, "gate": ROLLBACK_GATE,
+                "previous": previous.name if previous else None, "digest": digest,
+                "reason": reason, "actor": current_user.email})
+    db.commit()
+    if not hash_verified:
+        logger.warning("Rollback to %s: no recorded hash to verify, recorded it now", model.name)
+    return {
+        "id": model.id,
+        "name": model.name,
+        "display_name": model.display_name,
+        "is_default": True,
+        "gate": ROLLBACK_GATE,
+        "previous_model_id": previous.name if previous else None,
+        "hash_verified": hash_verified,
+        "message": f"{model.display_name} is the default model again"
     }
 
 
@@ -2326,7 +2471,7 @@ async def delete_model(
 ):
     """Deactivate or delete a model"""
     
-    # Get model info
+    _lock_model_registry(db)
     model = db.execute(
         text("SELECT id, name, file_path, is_default FROM models WHERE id = :model_id"),
         {"model_id": model_id}
@@ -2339,16 +2484,15 @@ async def delete_model(
         raise HTTPException(status_code=400, detail="Cannot delete the default model. Set another model as default first.")
     
     if delete_file:
-        # Delete the actual file
-        if os.path.exists(model.file_path):
-            os.remove(model.file_path)
-        # Delete from database
+        source = _canonical_checkpoint(model.name, model.file_path)
+        _ensure_unshared_checkpoint(db, source, exclude_id=model.id)
         db.execute(text("DELETE FROM models WHERE id = :model_id"), {"model_id": model_id})
+        source.unlink(missing_ok=True)
         message = "Model and file deleted"
     else:
         # Just deactivate
         db.execute(
-            text("UPDATE models SET is_active = false, updated_at = NOW() WHERE id = :model_id"),
+            text("UPDATE models SET is_active = false, updated_at = CURRENT_TIMESTAMP WHERE id = :model_id"),
             {"model_id": model_id}
         )
         message = "Model deactivated"
@@ -2447,8 +2591,10 @@ async def delete_user(
 async def get_default_model(db: Session = Depends(get_db)):
     """Get the current default model (public endpoint)"""
     
+    # The global default is public by definition. Do not require is_public
+    # here: a row written before that rule would hide the default.
     model = db.execute(text("""
-        SELECT name, display_name, version, model_type, file_path
+        SELECT name, display_name, version, model_type, is_public
         FROM models
         WHERE is_default = true AND is_active = true
         LIMIT 1
@@ -2456,13 +2602,15 @@ async def get_default_model(db: Session = Depends(get_db)):
     
     if not model:
         raise HTTPException(status_code=404, detail="No default model configured")
+    if not model.is_public:
+        logger.warning("Default model %s is marked private; the registry migration repairs it",
+                       model.name)
     
     return {
         "name": model.name,
         "display_name": model.display_name,
         "version": model.version,
-        "model_type": model.model_type,
-        "file_path": model.file_path
+        "model_type": model.model_type
     }
 
 
@@ -2529,11 +2677,21 @@ async def upload_model(
     if existing:
         raise HTTPException(status_code=400, detail="Model with this name already exists")
     
-    # Save file
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", name) or name.casefold() == "best":
+        raise HTTPException(400, "Invalid or reserved model name")
+    allowed = {s.strip().lower() for s in os.getenv("TRAINING_TRUSTED_UPLOAD_SHA256", "").split(",")}
+    digest = hashlib.sha256()
+    while chunk := file.file.read(1024**2):
+        digest.update(chunk)
+    if digest.hexdigest() not in allowed:
+        raise HTTPException(403, "An operator must authorize the checkpoint digest")
+    file.file.seek(0)
     file_path = MODELS_DIR / f"{name}.pt"
-    
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    try:
+        with file_path.open("xb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+    except FileExistsError:
+        raise HTTPException(409, "Refusing to overwrite an existing checkpoint")
     
     file_size = os.path.getsize(file_path)
     

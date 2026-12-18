@@ -3,9 +3,15 @@ Dataset Manager
 Handles dataset creation, upload, and management
 """
 
+import asyncio
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import List, Dict
 import shutil
+import os
+import hashlib
+import dataset_integrity as integrity
 from fastapi import UploadFile
 from PIL import Image
 import json
@@ -17,7 +23,7 @@ class DatasetManager:
     
     def __init__(self):
         """Initialize dataset manager"""
-        self.datasets_dir = Path("/app/datasets")
+        self.datasets_dir = Path(os.getenv("DATASETS_DIR", "/app/datasets"))
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
     
     
@@ -41,6 +47,8 @@ class DatasetManager:
             Path to dataset directory
         """
         
+        if not classes or any(not c.strip() for c in classes) or len(set(classes)) != len(classes):
+            raise ValueError("Class names must be unique and nonempty")
         dataset_path = self.datasets_dir / dataset_id
         
         # Create directory structure
@@ -49,7 +57,7 @@ class DatasetManager:
             (dataset_path / 'labels' / split).mkdir(parents=True, exist_ok=True)
         
         # Save classes
-        with open(dataset_path / "classes.txt", 'w') as f:
+        with open(dataset_path / "classes.txt", "w", encoding="utf-8") as f:
             f.write('\n'.join(classes))
         
         # Save metadata
@@ -89,12 +97,18 @@ class DatasetManager:
         """
         
         dataset_path = self.datasets_dir / dataset_id
+        if split not in integrity.SPLITS:
+            raise ValueError("Invalid split")
         images_dir = dataset_path / 'images' / split
         
         uploaded = []
         
         for file in files:
+            if Path(file.filename).name != file.filename or any(c in file.filename for c in "/\\:"):
+                raise ValueError("Invalid upload filename")
             # Validate image
+            if Path(file.filename).suffix.lower() not in integrity.EXTENSIONS:
+                raise ValueError("Expected JPG, JPEG or PNG")
             try:
                 image = Image.open(file.file)
                 image.verify()
@@ -135,11 +149,15 @@ class DatasetManager:
         """
         
         dataset_path = self.datasets_dir / dataset_id
+        if split not in integrity.SPLITS:
+            raise ValueError("Invalid split")
         labels_dir = dataset_path / 'labels' / split
         
         uploaded = []
         
         for file in files:
+            if Path(file.filename).name != file.filename or any(c in file.filename for c in "/\\:"):
+                raise ValueError("Invalid upload filename")
             # Validate .txt extension
             if not file.filename.endswith('.txt'):
                 print(f"⚠️  Not a .txt file: {file.filename}")
@@ -179,7 +197,7 @@ class DatasetManager:
             images_dir = dataset_path / 'images' / split
             labels_dir = dataset_path / 'labels' / split
             
-            image_count = len(list(images_dir.glob('*'))) if images_dir.exists() else 0
+            image_count = len(integrity.images(dataset_path, split))
             label_count = len(list(labels_dir.glob('*.txt'))) if labels_dir.exists() else 0
             
             stats['splits'][split] = {
@@ -199,9 +217,10 @@ class DatasetManager:
         
         stats['ready_for_training'] = (
             train_images > 0 and
-            train_labels > 0 and
+            train_labels > 0 and (dataset_path / "source_groups.json").exists() and
             val_images > 0 and
-            train_labels >= train_images * 0.8  # At least 80% labeled
+            all((dataset_path / "labels" / split / (image.stem + ".txt")).exists()
+                for split in ("train", "val") for image in integrity.images(dataset_path, split))
         )
         
         return stats
@@ -229,6 +248,8 @@ class DatasetManager:
                     metadata = json.load(f)
                 
                 dataset_id = metadata['dataset_id']
+                if dataset_dir.name != dataset_id or dataset_dir.is_symlink():
+                    raise ValueError("Dataset directory does not match metadata")
                 
                 # Get image count
                 image_count = 0
@@ -272,51 +293,8 @@ class DatasetManager:
             val_ratio: Ratio for validation set (default 0.2)
         """
         
-        import random
-        
-        dataset_path = self.datasets_dir / dataset_id
-        
-        # Get all images from train split
-        train_images = list((dataset_path / 'images' / 'train').glob('*'))
-        
-        if len(train_images) == 0:
-            print("⚠️  No images to split")
-            return
-        
-        # Shuffle
-        random.shuffle(train_images)
-        
-        # Calculate split points
-        total = len(train_images)
-        train_end = int(total * train_ratio)
-        val_end = train_end + int(total * val_ratio)
-        
-        # Move files
-        for i, img_path in enumerate(train_images):
-            label_path = dataset_path / 'labels' / 'train' / f"{img_path.stem}.txt"
-            
-            if i < train_end:
-                # Keep in train
-                continue
-            elif i < val_end:
-                # Move to val
-                dest_split = 'val'
-            else:
-                # Move to test
-                dest_split = 'test'
-            
-            # Move image
-            dest_img = dataset_path / 'images' / dest_split / img_path.name
-            shutil.move(img_path, dest_img)
-            
-            # Move label if exists
-            if label_path.exists():
-                dest_label = dataset_path / 'labels' / dest_split / label_path.name
-                shutil.move(label_path, dest_label)
-        
-        print(f"✂️  Split dataset: {train_end} train, {val_end - train_end} val, {total - val_end} test")
-    
-    
+        integrity.grouped_split(self.datasets_dir / dataset_id, train_ratio, val_ratio)
+
     async def upload_and_extract_zip(
         self,
         dataset_id: str,
@@ -346,11 +324,24 @@ class DatasetManager:
         try:
             # Extract ZIP
             with zipfile.ZipFile(zip_file, 'r') as zip_ref:
+                entries = zip_ref.infolist()
+                if len(entries) > 300000 or sum(e.file_size for e in entries) > int(os.getenv("ZIP_MAX_BYTES", str(4 * 1024**3))):
+                    raise ValueError("ZIP exceeds the configured extraction budget")
+                for entry in entries:
+                    name = entry.filename.replace("\\", "/")
+                    if name.startswith("/") or ":" in name or ".." in name.split("/"):
+                        raise ValueError("Invalid path in ZIP")
                 zip_ref.extractall(temp_extract)
             
             # Detect structure
             structure = await self._detect_dataset_structure(temp_extract)
             
+            source_root = structure.get("root") or structure["images_dir"].parent
+            groups = source_root / "source_groups.json"
+            if groups.exists():
+                shutil.copyfile(groups, dataset_path / "source_groups.json")
+            requested_classes = integrity.read_classes(dataset_path)
+            integrity.check_archive_taxonomy(source_root, requested_classes)
             if structure['type'] == 'split':
                 # Already has train/val/test structure (images/train, labels/train)
                 print(f"✅ Processing standard split structure")
@@ -378,6 +369,8 @@ class DatasetManager:
             # Cleanup temp
             shutil.rmtree(temp_extract)
             
+            if requested_classes != integrity.read_classes(dataset_path):
+                raise ValueError("Imported class order differs from the declared canonical taxonomy")
             # Validate
             validation = await self.validate_dataset(dataset_id)
             
@@ -391,7 +384,7 @@ class DatasetManager:
             # Cleanup on error
             if temp_extract.exists():
                 shutil.rmtree(temp_extract)
-            raise Exception(f"Failed to extract ZIP: {str(e)}")
+            raise ValueError(f"Failed to extract ZIP: {str(e)}") from e
     
     
     async def _detect_dataset_structure(self, extract_path: Path) -> Dict:
@@ -447,7 +440,7 @@ class DatasetManager:
                 }
         
         # STRUCTURE 3: Flat structure (images and labels in same dir or root)
-        image_files = list(extract_path.glob("*.jpg")) + list(extract_path.glob("*.png"))
+        image_files = [p for p in contents if p.is_file() and p.suffix.lower() in integrity.EXTENSIONS]
         label_files = list(extract_path.glob("*.txt"))
         
         if len(image_files) > 0:
@@ -463,7 +456,7 @@ class DatasetManager:
         # STRUCTURE 4: Check subdirectories for flat structure
         for subdir in extract_path.iterdir():
             if subdir.is_dir():
-                images = list(subdir.glob("*.jpg")) + list(subdir.glob("*.png"))
+                images = [p for p in subdir.iterdir() if p.is_file() and p.suffix.lower() in integrity.EXTENSIONS]
                 if len(images) > 0:
                     print(f"✅ Detected flat structure in subdirectory: {subdir.name}")
                     return {
@@ -510,7 +503,7 @@ class DatasetManager:
                     shutil.copy2(label, dest_labels / label.name)
         
         # Copy classes.txt if exists
-        for loc in [source, source / "images", source / "labels"]:
+        for loc in [images_src.parent, images_src, labels_src]:
             classes_file = loc / "classes.txt"
             if classes_file.exists():
                 shutil.copy2(classes_file, dest / "classes.txt")
@@ -569,35 +562,6 @@ class DatasetManager:
                 for label in src_labels.glob('*.txt'):
                     shutil.copy2(label, dest_labels / label.name)
         
-        # Copy data.yaml if exists (common in Roboflow exports)
-        data_yaml = root / "data.yaml"
-        if data_yaml.exists():
-            shutil.copy2(data_yaml, dest / "data.yaml")
-            print(f"📄 Copied data.yaml")
-        
-        # Try to extract classes from data.yaml or README
-        classes_extracted = False
-        
-        # Check data.yaml for classes
-        if data_yaml.exists():
-            try:
-                import yaml
-                with open(data_yaml, 'r') as f:
-                    data = yaml.safe_load(f)
-                    if 'names' in data:
-                        classes = data['names']
-                        # Write classes.txt
-                        with open(dest / "classes.txt", 'w') as cf:
-                            if isinstance(classes, list):
-                                cf.write('\n'.join(classes))
-                            elif isinstance(classes, dict):
-                                # Sometimes classes are dict: {0: 'class1', 1: 'class2'}
-                                cf.write('\n'.join([classes[i] for i in sorted(classes.keys())]))
-                        classes_extracted = True
-                        print(f"✅ Extracted {len(classes)} classes from data.yaml")
-            except Exception as e:
-                print(f"⚠️  Could not extract classes from data.yaml: {e}")
-        
         # Copy README if exists
         readme = root / "README.roboflow.txt"
         if readme.exists():
@@ -645,205 +609,92 @@ class DatasetManager:
         print(f"✅ Organized flat dataset to {target_split}")
     
     
+    async def set_groups(self, dataset_id: str, groups: Dict[str, str]):
+        base = self.datasets_dir / dataset_id
+        integrity.check_groups(base, groups)
+        path = base / "source_groups.json"
+        original = integrity.read_groups(base) if path.is_file() else {}
+        if any(groups.get(k) != v for k, v in original.items()):
+            raise ValueError("Cannot reassign a registered drawing family")
+        staged = path.with_suffix(".tmp")
+        staged.write_text(json.dumps(groups), encoding="utf-8")
+        staged.replace(path)
+
     async def validate_dataset(self, dataset_id: str) -> Dict:
-        """
-        Validate dataset structure and content
-        
-        Returns validation report with errors and warnings
-        """
-        
-        dataset_path = self.datasets_dir / dataset_id
-        
-        validation = {
-            "valid": True,
-            "errors": [],
-            "warnings": [],
-            "stats": {}
-        }
-        
-        # Check classes.txt exists
-        classes_file = dataset_path / "classes.txt"
-        if not classes_file.exists():
-            validation['errors'].append("Missing classes.txt file")
-            validation['valid'] = False
-        else:
-            with open(classes_file, 'r') as f:
-                classes = [line.strip() for line in f.readlines()]
-                num_classes = len(classes)
-                validation['stats']['num_classes'] = num_classes
-                validation['stats']['classes'] = classes
-        
-        # Validate each split
-        for split in ['train', 'val', 'test']:
-            images_dir = dataset_path / 'images' / split
-            labels_dir = dataset_path / 'labels' / split
-            
-            if not images_dir.exists():
-                if split == 'train':
-                    validation['errors'].append(f"Missing images/train directory")
-                    validation['valid'] = False
-                continue
-            
-            images = list(images_dir.glob('*.jpg')) + list(images_dir.glob('*.png'))
-            
-            if split == 'train' and len(images) < 10:
-                validation['errors'].append(f"Training set too small: {len(images)} images (minimum 10)")
-                validation['valid'] = False
-            
-            if split == 'val' and len(images) == 0:
-                validation['warnings'].append("No validation images - recommended for training")
-            
-            # Check labels
-            invalid_labels = []
-            missing_labels = []
-            
-            for img in images:
-                label_file = labels_dir / f"{img.stem}.txt"
-                
-                if not label_file.exists():
-                    missing_labels.append(img.name)
-                else:
-                    # Validate YOLO format
+        return await asyncio.to_thread(self._validate, dataset_id)
+
+    def _validate(self, dataset_id: str) -> Dict:
+        """Validate every image and label, binding queued runs to their exact content."""
+        base = self.datasets_dir / dataset_id
+        errors, warnings, stats = [], [], {}
+        try:
+            classes = integrity.read_classes(base)
+            stats.update(classes=classes, num_classes=len(classes))
+            metadata = json.loads((base / "metadata.json").read_text(encoding="utf-8"))
+            if metadata["classes"] != classes:
+                raise ValueError("Class IDs disagree with dataset metadata")
+            groups = integrity.read_groups(base)
+            integrity.check_groups(base, groups)
+            snapshot = hashlib.sha256(json.dumps([classes, groups], sort_keys=True).encode())
+            seen = {}
+            for split in integrity.SPLITS:
+                imgs = integrity.images(base, split)
+                if split in {"train", "val"} and not imgs:
+                    errors.append("Missing images for " + split)
+                count = 0
+                stems = set()
+                for img in imgs:
+                    if img.stem.casefold() in stems:
+                        errors.append(f"Ambiguous label stem: {img.name}")
+                    stems.add(img.stem.casefold())
+                    with Image.open(img) as sample:
+                        sample.verify()
+                    digest = hashlib.sha256(img.read_bytes()).digest()
+                    if digest in seen:
+                        errors.append(f"Duplicate image in {seen[digest]} and {split}: {img.name}")
+                    seen[digest] = split
+                    label = base / "labels" / split / (img.stem + ".txt")
                     try:
-                        is_valid = await self._validate_yolo_label(
-                            label_file,
-                            num_classes if classes_file.exists() else 999
-                        )
-                        if not is_valid:
-                            invalid_labels.append(img.name)
-                    except Exception as e:
-                        invalid_labels.append(f"{img.name}: {str(e)}")
-            
-            if len(missing_labels) > 0:
-                validation['warnings'].append(
-                    f"{split}: {len(missing_labels)} images without labels"
-                )
-            
-            if len(invalid_labels) > 0:
-                validation['errors'].append(
-                    f"{split}: {len(invalid_labels)} invalid label files"
-                )
-                validation['valid'] = False
-            
-            validation['stats'][f'{split}_images'] = len(images)
-            validation['stats'][f'{split}_labels'] = len(images) - len(missing_labels)
-        
-        # Overall check
-        total_images = sum([
-            validation['stats'].get(f'{split}_images', 0)
-            for split in ['train', 'val', 'test']
-        ])
-        
-        if total_images == 0:
-            validation['errors'].append("Dataset contains no images")
-            validation['valid'] = False
-        
-        return validation
-    
-    
-    async def _validate_yolo_label(self, label_file: Path, num_classes: int) -> bool:
-        """Validate single YOLO format label file"""
-        
-        with open(label_file, 'r') as f:
-            lines = f.readlines()
-        
-        if len(lines) == 0:
-            return True  # Empty label is valid (no objects)
-        
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            
-            parts = line.split()
-            
-            if len(parts) != 5:
-                return False  # Must be: class x y w h
-            
-            try:
-                class_id = int(parts[0])
-                x, y, w, h = map(float, parts[1:5])
-                
-                # Validate class ID
-                if class_id < 0 or class_id >= num_classes:
-                    return False
-                
-                # Validate coordinates (should be 0-1)
-                if not (0 <= x <= 1 and 0 <= y <= 1 and 0 <= w <= 1 and 0 <= h <= 1):
-                    return False
-                
-            except ValueError:
-                return False
-        
-        return True
-    
-    
-    async def merge_datasets(
-        self,
-        source_id: str,
-        target_id: str
-    ) -> Dict:
-        """
-        Merge source dataset into target dataset
-        
-        Args:
-            source_id: Source dataset ID
-            target_id: Target dataset ID
-            
-        Returns:
-            Merge results
-        """
-        
-        source_path = self.datasets_dir / source_id
-        target_path = self.datasets_dir / target_id
-        
-        if not source_path.exists():
-            raise ValueError(f"Source dataset not found: {source_id}")
-        
-        if not target_path.exists():
-            raise ValueError(f"Target dataset not found: {target_id}")
-        
-        merged_count = 0
-        
-        # Merge each split
-        for split in ['train', 'val', 'test']:
-            source_images = source_path / 'images' / split
-            source_labels = source_path / 'labels' / split
-            target_images = target_path / 'images' / split
-            target_labels = target_path / 'labels' / split
-            
-            if not source_images.exists():
-                continue
-            
-            target_images.mkdir(parents=True, exist_ok=True)
-            target_labels.mkdir(parents=True, exist_ok=True)
-            
-            # Copy images
-            for img in source_images.glob('*'):
-                if img.suffix.lower() in ['.jpg', '.jpeg', '.png']:
-                    dest = target_images / img.name
-                    
-                    # Rename if exists
-                    counter = 1
-                    while dest.exists():
-                        dest = target_images / f"{img.stem}_{counter}{img.suffix}"
-                        counter += 1
-                    
-                    shutil.copy2(img, dest)
-                    
-                    # Copy corresponding label
-                    label_file = source_labels / f"{img.stem}.txt"
-                    if label_file.exists():
-                        label_dest = target_labels / f"{dest.stem}.txt"
-                        shutil.copy2(label_file, label_dest)
-                    
-                    merged_count += 1
-        
-        print(f"✅ Merged {merged_count} images from {source_id} to {target_id}")
-        
-        return {
-            "status": "success",
-            "merged_images": merged_count,
-            "source": source_id,
-            "target": target_id
-        }
+                        integrity.labels(label, len(classes))
+                        snapshot.update(json.dumps([split, img.name]).encode())
+                        snapshot.update(digest)
+                        snapshot.update(hashlib.sha256(label.read_bytes()).digest())
+                        count += 1
+                    except (ValueError, OSError) as error:
+                        errors.append(str(error))
+                stats[f"{split}_images"] = len(imgs)
+                stats[f"{split}_labels"] = count
+                if any(p.stem.casefold() not in stems for p in (base / "labels" / split).glob("*.txt")):
+                    errors.append(f"Orphan labels in {split}")
+            stats["digest"] = snapshot.hexdigest()
+        except (OSError, ValueError, SyntaxError, KeyError, Image.DecompressionBombError) as error:
+            errors.append(str(error))
+        return {"valid": not errors, "errors": errors, "warnings": warnings, "stats": stats}
+
+    @contextmanager
+    def training_view(self, dataset_id, training_dir, should_stop):
+        """Keep generated YOLO caches and JPEG repairs out of operator datasets."""
+        from training_engine import TrainingStopped
+        base = self.datasets_dir / dataset_id
+        budget = min(int(os.getenv("AUTOLEARN_RUN_BYTES", str(4 * 1024**3))),
+                     shutil.disk_usage(training_dir).free - 128 * 1024**2)
+        with TemporaryDirectory(dir=training_dir, prefix="inputs-") as tmp:
+            view = Path(tmp)
+            shutil.copyfile(base / "classes.txt", view / "classes.txt")
+            for split in ("train", "val"):
+                for part in ("images", "labels"):
+                    (view / part / split).mkdir(parents=True)
+                for index, img in enumerate(integrity.images(base, split)):
+                    if index % 128 == 0 and should_stop():
+                        raise TrainingStopped()
+                    label = base / "labels" / split / (img.stem + ".txt")
+                    budget -= img.stat().st_size + label.stat().st_size
+                    if budget < 0:
+                        raise ValueError("Run byte budget exceeded")
+                    for src in (img, label):
+                        shutil.copyfile(src, view / src.relative_to(base))
+            yield view
+
+    async def merge_datasets(self, source_id, target_id):
+        count = integrity.merge(self.datasets_dir / source_id, self.datasets_dir / target_id)
+        return {"status": "success", "merged_images": count, "source": source_id, "target": target_id}

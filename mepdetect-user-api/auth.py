@@ -16,6 +16,19 @@ import secrets
 # Configuration
 # CRITICAL: Load from environment to ensure consistency across restarts
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", os.getenv("SECRET_KEY", secrets.token_urlsafe(32)))
+
+# Placeholders that shipped as defaults at one time. A token signed with a
+# publicly known key can be forged for any account, admins included, so the
+# service refuses to start on one instead of quietly accepting it.
+_KNOWN_PLACEHOLDER_SECRETS = {
+    "change-me-in-production",
+    "your-super-secret-jwt-key-change-in-production",
+}
+if SECRET_KEY in _KNOWN_PLACEHOLDER_SECRETS:
+    raise RuntimeError(
+        "JWT_SECRET_KEY / SECRET_KEY is a published placeholder. "
+        "Set a real secret: openssl rand -hex 32"
+    )
 ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))  # Default 24 hours
 REFRESH_TOKEN_EXPIRE_DAYS = 7
@@ -123,6 +136,8 @@ async def get_current_user(
     token = credentials.credentials
     payload = verify_token(token)
     
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="Access token required")
     email: str = payload.get("sub")
     if email is None:
         raise HTTPException(

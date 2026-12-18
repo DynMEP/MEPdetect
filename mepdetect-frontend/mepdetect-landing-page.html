@@ -473,8 +473,13 @@
         // ========================================
         // MEPdetect API Integration
         // ========================================
-        const API_DETECTION = 'https://api.mepdetect.com';
-        const API_TRAINING = 'https://train.mepdetect.com';
+        const localStack = window.location.port === '8090';
+        const hosted = ['mepdetect.com', 'www.mepdetect.com'].includes(window.location.hostname);
+        const localOrigin = window.location.protocol + '//' + window.location.hostname;
+        const API_DETECTION = localStack ? localOrigin + ':8091'
+            : hosted ? 'https://api.mepdetect.com' : window.location.origin;
+        const API_TRAINING = localStack ? localOrigin + ':8092'
+            : hosted ? 'https://train.mepdetect.com' : window.location.origin;
         let currentJobId = null;
 
         // Main Detection Handler

@@ -1,0 +1,15 @@
+# Opt-in training override. Requires a working NVIDIA container runtime.
+services:
+  training-api:
+    build:
+      args:
+        TORCH_PROFILE: cu128
+    environment:
+      TRAINING_DEVICE: "0"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
