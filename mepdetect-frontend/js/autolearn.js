@@ -118,9 +118,18 @@
             };
             label.append(checkbox, node('span', entry.description || symbols.get(entry.symbol_id)?.description || 'Unidentified symbol'));
             const score = entry.score ?? entry.confidence;
+            const links = node('div'); links.className = 'al-actions';
+            // Open the sheet at the entry's box: the legend row for a reference,
+            // the plan location for a detection, and its legend reference.
+            const sources = kind() === 'symbol' ? [[entry, 'Show in drawing']] :
+                [[entry, 'Show in drawing'], [symbols.get(entry.symbol_id), 'Show legend']];
+            for (const [target, title] of sources) {
+                if (target && locate(target)) links.append(addButton(title, () => showInDrawing(target)));
+            }
             box.append(pictures, label,
                 node('small', 'Class ' + (state.classes[entry.class_id] ?? 'unassigned')),
-                node('small', [entry.status, entry.method, Number.isFinite(score) ? 'score ' + score.toFixed(3) : '', 'p. ' + entry.page].filter(Boolean).join(' | ')));
+                node('small', [entry.status, entry.method, Number.isFinite(score) ? 'score ' + score.toFixed(3) : '', 'p. ' + entry.page].filter(Boolean).join(' | ')),
+                links);
             host.append(box);
         }
         if (!items.length) host.append(node('p', 'No entries in this project.'));
@@ -306,14 +315,14 @@
     // Region marking. Each extraction searches every sheet again, so regions are
     // collected in a list and sent together: new references, exclusions and the
     // saved regions to remove.
-    let preview, start, end, drawing, selectedPage, pending = [], removals = [];
+    let preview, start, end, drawing, selectedPage, focus, pending = [], removals = [];
     const canvas = byId('canvas'), ctx = canvas.getContext('2d');
-    const tones = {symbol: '#15803d', exclude: '#b91c1c', pending: '#1952cf', removed: '#94a3b8'};
+    const tones = {symbol: '#15803d', exclude: '#b91c1c', pending: '#1952cf', removed: '#94a3b8', focus: '#ea580c'};
     const same = (a, b) => a.page === b.page && a.bbox.every((v, i) => Math.abs(v - b.bbox[i]) < 0.01);
     const saved = () => state?.drawings.find(d => d.id === drawing?.id)?.marked_regions || [];
     const extracting = () => (state?.jobs || []).some(j => j.kind === 'extract' && ['queued', 'running'].includes(j.status));
     function closeRegion() {
-        preview?.close(); preview = start = end = drawing = selectedPage = undefined;
+        preview?.close(); preview = start = end = drawing = selectedPage = focus = undefined;
         pending = []; removals = [];
         canvas.width = canvas.height = 1; byId('region-panel').hidden = true; byId('region-list').replaceChildren();
     }
@@ -358,6 +367,12 @@
             ctx.strokeStyle = tones[tone]; ctx.lineWidth = width;
             ctx.strokeRect(...toCanvas(r.bbox));
         }
+        if (focus?.page === selectedPage.page) {
+            // Highlight with a halo: the box itself may sit on a saved region.
+            const [x, y, w, h] = toCanvas(focus.bbox), pad = 4 * width;
+            ctx.strokeStyle = tones.focus; ctx.lineWidth = 2 * width;
+            ctx.strokeRect(x - pad, y - pad, w + 2 * pad, h + 2 * pad);
+        }
         ctx.setLineDash([width * 2, width]);
         if (start && end) {
             ctx.strokeStyle = tones.pending; ctx.lineWidth = width;
@@ -392,6 +407,23 @@
         byId('apply-region').textContent = 'Extract (' + pending.length + ' new, ' + removals.length + ' removed)';
         byId('apply-region').title = running ? 'Wait for the running extraction: it would overwrite this list.' : '';
         byId('add-region').disabled = !(start && end && start[0] !== end[0] && start[1] !== end[1]);
+    }
+    function locate(entry) {
+        const d = state.drawings.find(x => x.id === entry.drawing_id);
+        const page = d?.pages?.find(p => p.page === entry.page);
+        return d && page && entry.bbox ? [d, page] : null;
+    }
+    async function showInDrawing(entry) {
+        const [d, page] = locate(entry);
+        if (drawing?.id !== d.id || selectedPage?.page !== page.page) await region(d, page);
+        else byId('region-panel').scrollIntoView({block: 'start'});
+        focus = {page: page.page, bbox: entry.bbox};
+        if (Number(byId('zoom').value) < 4) byId('zoom').value = '4';
+        zoom(); render();
+        const [x, y, w, h] = toCanvas(entry.bbox), k = canvas.clientWidth / canvas.width, view = canvas.parentElement;
+        view.scrollLeft = (x + w / 2) * k - view.clientWidth / 2;
+        view.scrollTop = (y + h / 2) * k - view.clientHeight / 2;
+        message('Page ' + page.page + ': the orange box marks ' + (entry.description || 'the detection') + '.');
     }
     function point(e) {
         const box = canvas.getBoundingClientRect(), clamp = x => Math.max(0, Math.min(1, x));
