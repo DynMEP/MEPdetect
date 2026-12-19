@@ -464,6 +464,22 @@ def caption_grid(gray, lines, scale):
     return rows
 
 
+# How far right of the legend heading a description may start, in text heights.
+DESCRIPTION_REACH = 15
+
+
+def _aligned(found):
+    """Legend descriptions share a left edge. With three rows or more, drop a row whose
+    description lines up with no other: OCR read it from inside a symbol drawing."""
+    if len(found) < 3:
+        return [(d, g, b) for d, g, b, _ in found]
+    return [
+        (d, g, b)
+        for i, (d, g, b, h) in enumerate(found)
+        if any(abs(b[0] - o[2][0]) <= 0.6 * max(h, o[3]) for j, o in enumerate(found) if j != i)
+    ]
+
+
 class LegendBudgetExceeded(ValueError):
     """Too many automatic legend rows on one page. Manual regions still apply."""
 
@@ -480,6 +496,7 @@ def legend_rows(gray, lines, vectors, page):
         if grid:
             return grid, [bounds]
     exclusions, rows = list(_title_blocks(lines, vectors, bounds)), []
+    seen = 0  # every row read, kept or not: the budget below judges the sheet
     for title, head in headings:
         hh = max(2, head[3] - head[1])
         column_left = max(0, head[0] - 5 * hh)
@@ -489,6 +506,7 @@ def legend_rows(gray, lines, vectors, page):
         )
         last_y = head[3]
         members = [head]
+        found = []
         for description, box in lines:
             if box[1] < head[3] - 0.2 * hh or not column_left <= box[0] < column_right:
                 continue
@@ -541,11 +559,18 @@ def legend_rows(gray, lines, vectors, page):
                 min(bounds[2], glyph[2] + pad),
                 min(bounds[3], glyph[3] + pad),
             ]
-            if len(rows) >= 256:
+            if seen >= 256:
                 raise LegendBudgetExceeded("Symbol extraction budget exceeded")
+            seen += 1
+            found.append((description, glyph, box, h))
+            last_y = box[3]
+        # A description sits beside its symbol, just right of the heading. Text far to
+        # the right of it (a parameter table on the same sheet) is not a legend row. The
+        # budget above still counts those rows, so a dense sheet stays manual.
+        near = [f for f in found if f[2][0] - head[0] <= DESCRIPTION_REACH * f[3]]
+        for description, glyph, box in _aligned(near):
             rows.append((description, glyph, discipline(title), page["method"]))
             members.extend([glyph, box])
-            last_y = box[3]
         exclusions.append(union(members))
     width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
     for title, box in lines:
