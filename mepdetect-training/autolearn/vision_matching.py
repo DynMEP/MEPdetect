@@ -51,9 +51,10 @@ MIN_INK_COVERAGE = 0.9
 # A correlation below WEAK_MATCH (circle tags with a leader line reach 0.67-0.69 and
 # cover 0.90-0.92) needs WEAK_MATCH_COVERAGE.
 WEAK_MATCH, WEAK_MATCH_COVERAGE = 0.72, 0.95
-# Extra template scale on scanned pages, where no vector index can rescale the
-# legend: unit symbols are often drawn about half the size of their legend glyph.
-SCAN_SCALES = (0.55,)
+# Extra template scales on scanned pages, where no vector index can rescale the
+# legend: unit symbols are often drawn about half the size of their legend glyph,
+# and a small legend can show its symbols at half the size used on the diagram.
+SCAN_SCALES = (0.55, 1.5, 2.0)
 
 
 class ProposalBudget(ValueError):
@@ -112,6 +113,39 @@ def plausible(symbol, reference_ink, box, gray, scale, text, words=True):
         return True
     area = max(1e-6, (box[2] - box[0]) * (box[3] - box[1]))
     return sum(intersect(b, box) for _, b in nearby) / area < 0.3
+
+
+def _same(a, b):
+    return (
+        a.shape == b.shape
+        and min(a.shape) >= 3
+        and a.std() >= 3
+        and cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.95
+    )
+
+
+def poses(reference, rotations, mirror=True):
+    """Distinct orientations to search: each rotation of the reference, then (with
+    mirror) each rotation of its mirror image, skipping any that repeats an earlier one.
+
+    Drawings place a symbol and its mirror image (a switch blade hinged above or
+    below), which no rotation of the legend glyph reaches. A symmetric glyph (a box,
+    a fuse) repeats itself under a half turn or a flip and is searched once.
+    """
+    if reference is None or not reference.size:
+        return []
+    kept, result = [], []
+    for flip in (False, True) if mirror else (False,):
+        image = np.ascontiguousarray(reference[:, ::-1]) if flip else reference
+        angles = []
+        for angle in rotations:
+            turned = np.ascontiguousarray(np.rot90(image, k=int(angle) // 90))
+            if not any(_same(turned, other) for other in kept):
+                kept.append(turned)
+                angles.append(angle)
+        if angles:
+            result.append((flip, image, angles))
+    return result
 
 
 def ink_coverage(reference, patch, angle):
@@ -458,7 +492,7 @@ def _groups(detections):
     """Joint NMS across tiles, competing classes, scales and methods."""
     grid = defaultdict(set)
     groups = []
-    for score, box, symbol, method, angle, factor in sorted(
+    for score, box, symbol, method, angle, factor, mirror in sorted(
         detections, key=lambda d: (-d[0], d[2].get("status") != "APPROVED")
     ):
         cells = [
@@ -477,7 +511,8 @@ def _groups(detections):
         key = uid_for_class(symbol)
         if key not in classes:
             classes[key] = dict(
-                score=score, symbol=symbol, evidence={}, angle=angle, scale=factor, scales=set()
+                score=score, symbol=symbol, evidence={}, angle=angle, scale=factor, scales=set(),
+                mirror=mirror,
             )
         classes[key]["evidence"].setdefault(method, score)
         if method == "template_ncc":
@@ -495,9 +530,11 @@ def _rank(classes, patch, context, encoder):
         evidence = item["evidence"]
         angle = item["angle"]
         if encoder and symbol.get("embedding"):
-            if angle not in embeddings:
-                embeddings[angle] = encoder(np.rot90(patch, -int(angle // 90)))
-            similarity = float(np.clip(np.dot(embeddings[angle], symbol["embedding"]), -1, 1))
+            pose = angle, item["mirror"]
+            if pose not in embeddings:
+                upright = np.rot90(patch, -int(angle // 90))
+                embeddings[pose] = encoder(upright[:, ::-1] if item["mirror"] else upright)
+            similarity = float(np.clip(np.dot(embeddings[pose], symbol["embedding"]), -1, 1))
             evidence["embedding"] = similarity
         distance = float(np.mean(np.abs(geometry - symbol["descriptor"])))
         item["shape_distance"] = distance
@@ -551,7 +588,7 @@ def match_page(
     # On a scanned sheet every line is OCR, which also reads symbols as words.
     words = page.get("method") != "ocr"
 
-    def add(found, symbol, box, score, method, angle=0, factor=1):
+    def add(found, symbol, box, score, method, angle=0, factor=1, mirror=False):
         if (
             not inside(box, page["extent"])
             or any(intersect(box, b) > 0 for b in excluded)
@@ -571,13 +608,14 @@ def match_page(
             if observed is None or _covers(found["shape"], observed, angle) > 0.12:
                 return
         if method == "template_ncc" and found["shape"] is None:
-            coverage = ink_coverage(found["reference"], crop(gray, box, scale), angle)
+            reference = found["reference"][:, ::-1] if mirror else found["reference"]
+            coverage = ink_coverage(reference, crop(gray, box, scale), angle)
             # A weak correlation must be confirmed by nearly all of the strokes.
             if coverage < (MIN_INK_COVERAGE if score >= WEAK_MATCH else WEAK_MATCH_COVERAGE):
                 return
         if len(found["rows"]) >= per_symbol:
             raise ProposalBudget(symbol.get("description") or symbol.get("id"))
-        found["rows"].append((score, list(box), symbol, method, angle, factor))
+        found["rows"].append((score, list(box), symbol, method, angle, factor, mirror))
 
     for symbol, reference in symbols:
         if check:
@@ -618,16 +656,20 @@ def _search(symbol, reference, found, add, gray, page, vectors, lines, index, ch
     source_scale = symbol.get("render_scale", scale) if same_units else scale
     factors = [f * scale / source_scale for f in scales]
     if "template_ncc" in methods:
-        for box, score, angle, factor in templates(gray, reference, rotations, factors, check):
-            add(
-                found,
-                symbol,
-                [v / scale for v in box],
-                score,
-                "template_ncc",
-                angle,
-                factor * source_scale / scale,
-            )
+        # Mirror images only on sheets without strokes (scans): a vector sheet would
+        # need its stroke check mirrored too, and pays the double search for nothing.
+        for mirror, image, angles in poses(reference, rotations, not vectors):
+            for box, score, angle, factor in templates(gray, image, angles, factors, check):
+                add(
+                    found,
+                    symbol,
+                    [v / scale for v in box],
+                    score,
+                    "template_ncc",
+                    angle,
+                    factor * source_scale / scale,
+                    mirror,
+                )
     if page["coordinate_system"] == "pdf_points" and "pdf_vector" in methods:
         for box, factor, angle, score in index.proposals(symbol, rotations):
             add(found, symbol, box, score, "pdf_vector", angle, factor)
@@ -690,6 +732,7 @@ def _resolve(detections, gray, page, symbols, excluded, vectors, lines, teacher,
             and symbol.get("status") == "APPROVED"
             and evidence.get("contour", 1.0) >= 0.35
             and best["angle"] in symbol.get("allowed_rotations", [0])
+            and not best["mirror"]
         )
         verdict = status(class_id, best["score"], margin, corroborated, thresholds)
         if conflicts or evidence.get("embedding", 1) < 0.5:
@@ -705,6 +748,7 @@ def _resolve(detections, gray, page, symbols, excluded, vectors, lines, teacher,
                 evidence=evidence,
                 status=verdict,
                 orientation=best["angle"],
+                mirrored=best["mirror"],
                 scale=best["scale"],
                 margin=margin,
                 runner_up_class=ranked[1]["symbol"]["class_id"] if len(ranked) > 1 else None,

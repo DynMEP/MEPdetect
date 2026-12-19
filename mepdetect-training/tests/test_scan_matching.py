@@ -2,8 +2,9 @@
 
 import cv2
 import numpy as np
+import pytest
 
-from autolearn.vision_matching import descriptor, ink_coverage, match_page
+from autolearn.vision_matching import descriptor, ink_coverage, match_page, poses
 
 
 def arrester(size=40):
@@ -42,20 +43,61 @@ def test_coverage_counts_the_reference_strokes_only():
     assert ink_coverage(ref, turned, 90) == 1.0
 
 
-def test_scanned_sheet_finds_units_drawn_half_the_legend_size():
+def switch(size=40):
+    """Disconnect switch: two stubs on one line, the blade raised at its free end."""
+    image = np.full((size // 2, size), 255, np.uint8)
+    y = size // 2 - 4
+    cv2.line(image, (2, y), (12, y), 0, 2)
+    cv2.line(image, (14, 3), (28, y), 0, 2)
+    cv2.line(image, (28, y), (size - 3, y), 0, 2)
+    return image
+
+
+def _symbol(name, ref):
+    return dict(id=name, class_id=0, normalized_description=name,
+                status="REVIEW_REQUIRED", descriptor=descriptor(ref))
+
+
+def _page(method, gray):
+    return dict(extent=[0, 0, gray.shape[1], gray.shape[0]], coordinate_system="pixels",
+                render_scale=1, method=method)
+
+
+@pytest.mark.parametrize("size", [22, 80])
+def test_scanned_sheet_finds_units_drawn_at_another_size(size):
+    """Unit symbols at half the legend size, main equipment at twice its size."""
     ref = inverter()
-    gray = np.full((120, 200), 255, np.uint8)
-    small = cv2.resize(ref, (22, 22), interpolation=cv2.INTER_AREA)
-    gray[50:72, 120:142] = small
-    symbol = dict(id="i", class_id=0, normalized_description="inverter",
-                  status="REVIEW_REQUIRED", descriptor=descriptor(ref))
+    gray = np.full((200, 260), 255, np.uint8)
+    gray[50:50 + size, 120:120 + size] = cv2.resize(ref, (size, size),
+                                                    interpolation=cv2.INTER_AREA)
+    symbol = _symbol("inverter", ref)
 
     def hits(method):
-        page = dict(extent=[0, 0, 200, 120], coordinate_system="pixels", render_scale=1,
-                    method=method)
-        return match_page(gray, page, [(symbol, ref)], [], [], [], rotations=(0,),
-                          scales=(1.0,))
+        return match_page(gray, _page(method, gray), [(symbol, ref)], [], [], [],
+                          rotations=(0,), scales=(1.0,))
 
     found = hits("ocr")
     assert len(found) == 1 and abs(found[0]["bbox"][0] - 120) <= 2
     assert hits("native_pdf") == []  # vector sheets rescale through their strokes
+
+
+def test_poses_skip_orientations_a_symmetric_glyph_repeats():
+    box = np.full((40, 40), 255, np.uint8)
+    cv2.rectangle(box, (5, 5), (34, 34), 0, 2)
+    assert [(m, a) for m, _, a in poses(box, (0, 90, 180, 270))] == [(False, [0])]
+    blade = switch()
+    assert [(m, a) for m, _, a in poses(blade, (0, 90, 180, 270))] == [
+        (False, [0, 90, 180, 270]), (True, [0, 90, 180, 270])]
+
+
+def test_mirrored_switch_is_found():
+    """A blade hinged on the other side is the legend glyph mirrored, not turned."""
+    ref = switch()
+    gray = np.full((160, 160), 255, np.uint8)
+    flipped = np.ascontiguousarray(np.rot90(ref[:, ::-1]))  # vertical, mirrored
+    gray[60:60 + flipped.shape[0], 70:70 + flipped.shape[1]] = flipped
+    found = match_page(gray, _page("ocr", gray), [(_symbol("switch", ref), ref)], [], [], [],
+                       scales=(1.0,))
+    assert len(found) == 1
+    assert found[0]["mirrored"] is True and found[0]["orientation"] == 90
+    assert abs(found[0]["bbox"][0] - 70) <= 2 and abs(found[0]["bbox"][1] - 60) <= 2
