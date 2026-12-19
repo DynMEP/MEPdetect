@@ -33,6 +33,23 @@ def publish_image(directory, folder, db, item):
     put(db, "images", {"id": item["id"], "path": item["raster_path"]})
 
 
+def _same_region(a, b):
+    return a["page"] == b["page"] and all(abs(x - y) < 0.01 for x, y in zip(a["bbox"], b["bbox"]))
+
+
+def merge_regions(saved, new, remove=()):
+    """Saved regions minus the removed ones, then the new ones.
+
+    Marking the same box again replaces it, so a corrected description or kind
+    does not leave a duplicate reference behind.
+    """
+    kept = [r for r in saved if not any(_same_region(r, k) for k in remove)]
+    for region in new:
+        kept = [r for r in kept if not _same_region(r, region)]
+        kept.append(region)
+    return kept
+
+
 def extract(directory, args, check):
     from .vision import analyze
 
@@ -46,7 +63,7 @@ def extract(directory, args, check):
         from training_engine import YOLO
 
         teacher = YOLO(str(checked_path(directory, champion)))
-    regions = drawing.get("regions", []) + args["regions"]
+    regions = merge_regions(drawing.get("regions", []), args["regions"], args.get("remove", []))
     if len(regions) > 128:
         raise ValueError("Too many manual regions")
     folder = directory / "extracts" / uid()

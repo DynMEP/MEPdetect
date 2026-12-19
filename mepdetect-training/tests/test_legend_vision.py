@@ -504,3 +504,124 @@ def test_unmapped_repeated_blocks_are_not_counted(tmp_path):
     group = result["candidates"][0]
     assert group["status"] == "UNKNOWN" and group["class_id"] is None
     assert group["evidence"]["instances"] == 3
+
+
+def _match(gray, symbol, reference, lines=(), page=None, **options):
+    from autolearn.vision_matching import match_page
+
+    page = dict(extent=[0, 0, gray.shape[1], gray.shape[0]], coordinate_system="pixels",
+                render_scale=1, **(page or {}))
+    return match_page(gray, page, [(symbol, reference)], [], [], list(lines),
+                      rotations=(0,), scales=(1.0,), **options)
+
+
+def _plain(**extra):
+    from autolearn.vision_matching import descriptor
+
+    return dict(id="s", class_id=0, normalized_description="switch", status="REVIEW_REQUIRED",
+                descriptor=descriptor(_chip()), **extra)
+
+
+def test_grey_background_and_words_are_not_symbols():
+    gray = np.full((60, 200), 255, np.uint8)
+    gray[10:48, 10:42] = _chip()
+    gray[10:48, 80:112] = np.maximum(_chip(), 190)  # the same shape in a grey base plan
+    gray[10:48, 150:182] = _chip()
+    word = ("SWITCHBOARD", [148, 12, 184, 46])  # text drawn over the third copy
+    hits = _match(gray, _plain(), _chip(), [word])
+    assert [round(h["bbox"][0]) for h in hits] == [10]
+
+
+def test_ocr_reading_a_symbol_as_a_word_keeps_it():
+    gray = np.full((60, 60), 255, np.uint8)
+    gray[10:48, 10:42] = _chip()
+    misread = ("lev?", [10, 10, 42, 48])  # OCR text, after the page's native lines
+    hits = _match(gray, _plain(), _chip(), [misread], page=dict(native_lines=0))
+    assert len(hits) == 1
+    scanned = _match(gray, _plain(), _chip(), [misread], page=dict(method="ocr"))
+    assert len(scanned) == 1
+
+
+def test_tag_box_needs_its_letters():
+    gray = np.full((60, 140), 255, np.uint8)
+    gray[10:48, 10:42] = _chip()
+    gray[10:48, 80:112] = _chip()
+    lines = [("T1", [14, 14, 30, 24]), ("X1", [84, 14, 100, 24])]
+    hits = _match(gray, _plain(embedded_text=["T3"]), _chip(), lines)
+    assert [round(h["bbox"][0]) for h in hits] == [10]
+
+
+def test_generic_reference_is_skipped_not_fatal():
+    gray = np.full((200, 200), 255, np.uint8)
+    for y in range(10, 190, 12):
+        gray[y : y + 2, 10:190] = 0
+    bar = np.full((10, 40), 255, np.uint8)
+    bar[4:6, :] = 0
+    notes = []
+    hits = _match(gray, _plain(description="Feeder"), bar, notes=notes, per_symbol=20)
+    assert hits == [] and len(notes) == 1 and "Feeder" in notes[0]
+
+
+def test_tag_box_found_through_its_text(tmp_path):
+    from autolearn.vision_matching import GeometryIndex
+    from autolearn.vision_pages import inside, read_pages
+
+    path = tmp_path / "tags.pdf"
+    with fitz.open() as doc:
+        legend = doc.new_page(width=300, height=200)
+        legend.draw_rect(fitz.Rect(40, 40, 70, 58), width=0.8)
+        legend.insert_text((48, 53), "T3", fontsize=8)
+        plan = doc.new_page(width=300, height=200)
+        plan.draw_rect(fitz.Rect(100, 100, 130, 118), width=0.8)
+        plan.insert_text((106, 113), "T12", fontsize=8)  # same box, other tag
+        plan.draw_rect(fitz.Rect(200, 100, 230, 118), width=0.8)
+        plan.insert_text((208, 113), "X1", fontsize=8)  # other letters
+        plan.insert_text((60, 160), "T5", fontsize=8)  # a tag with no box
+        doc.save(str(path))
+    (_, legend_lines, legend_vectors, _), (_, lines, vectors, _) = list(read_pages(path, [], False))
+    box = [38, 38, 72, 60]
+    symbol = dict(
+        bbox=box,
+        vector=[v for v in legend_vectors if inside(v["bbox"], box)],
+        embedded_text=[t for t, b in legend_lines if inside(b, box)],
+        embedded_text_boxes=[b for _, b in legend_lines if inside(b, box)],
+    )
+    hits = list(GeometryIndex(vectors).tagged(symbol, lines))
+    assert len(hits) == 1
+    found = hits[0][0]
+    assert abs((found[0] + found[2]) / 2 - 115) < 2 and abs((found[1] + found[3]) / 2 - 109) < 2
+
+
+def test_marked_regions_replace_and_remove():
+    from autolearn.pipeline import merge_regions
+
+    old = dict(page=1, bbox=[1, 1, 5, 5], kind="symbol", description="Duplex")
+    note = dict(page=6, bbox=[10, 10, 50, 50], kind="exclude")
+    fixed = dict(page=1, bbox=[1, 1, 5, 5], kind="symbol", description="Duplex receptacle")
+    merged = merge_regions([old, note], [fixed])
+    assert merged == [note, fixed]
+    assert merge_regions(merged, [], [dict(page=6, bbox=[10, 10, 50, 50])]) == [fixed]
+
+
+def test_picture_match_needs_strokes_on_vector_sheets(tmp_path):
+    path = tmp_path / "strokes.pdf"
+    with fitz.open() as doc:
+        legend = doc.new_page(width=300, height=200)
+        _receptacle(legend, 60, 60)
+        picture = legend.get_pixmap(dpi=288, clip=fitz.Rect(54, 57, 70, 66))
+        plan = doc.new_page(width=300, height=200)
+        _receptacle(plan, 50, 50)
+        plan.draw_line((50, 45), (50, 55), width=0.5)  # a G variant adds a stroke
+        plan.insert_image(fitz.Rect(196, 137, 212, 146), pixmap=picture)  # no strokes
+        doc.save(str(path))
+    result = analyze(
+        path,
+        tmp_path,
+        ["Duplex"],
+        [dict(page=1, bbox=[54, 57, 70, 66], description="Duplex")],
+        ocr=False,
+        matching={"methods": ("template_ncc",), "rotations": (0,)},
+    )
+    hits = [c["bbox"] for c in result["candidates"] if c["page"] == 2]
+    assert len(hits) == 1
+    assert abs((hits[0][0] + hits[0][2]) / 2 - 52) < 4 and abs((hits[0][1] + hits[0][3]) / 2 - 50) < 4

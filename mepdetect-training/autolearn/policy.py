@@ -122,8 +122,16 @@ class Region(Payload):
         return self
 
 
+class RegionKey(Payload):
+    page: int = Field(ge=1)
+    bbox: tuple[float, float, float, float]
+
+
 class Extraction(Payload):
     regions: list[Region] = Field(default_factory=list, max_length=128)
+    # Saved regions to drop, named by page and box: indexes could shift under a
+    # concurrent extraction.
+    remove: list[RegionKey] = Field(default_factory=list, max_length=128)
 
 
 class Review(Payload):

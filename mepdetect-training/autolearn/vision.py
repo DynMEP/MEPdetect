@@ -92,6 +92,7 @@ def _symbol(directory, gray, lines, vectors, page, names, row):
         descriptor=descriptor(ref),
         contours=contours(ref),
         embedded_text=[t for t, b in lines if inside(b, box)],
+        embedded_text_boxes=[b for _, b in lines if inside(b, box)],
         orientation=0,
         scale=1.0,
         render_scale=page["render_scale"],
@@ -286,6 +287,7 @@ def analyze(
                     detections.append(dict(pred, method="yoloe"))
             return detections
 
+        skipped = {}
         for page in pages:
             if check:
                 check()
@@ -293,6 +295,7 @@ def analyze(
                 lines, vectors = json.load(cache)
             gray = _load_image(directory / page["raster_path"])
             excluded = page["exclusions"]
+            notes = []
             results = (
                 []
                 if page["extent"] in excluded
@@ -307,9 +310,12 @@ def analyze(
                     encoder=encoder,
                     thresholds=thresholds,
                     check=check,
+                    notes=notes,
                     **(matching or {}),
                 )
             )
+            for note in notes:
+                skipped.setdefault(note, []).append(str(page["page"]))
             for n, row in enumerate(results):
                 if check and n % 50 == 0:
                     check()
@@ -327,6 +333,7 @@ def analyze(
             if "cad_extent" in page:
                 page["exclusions"] = [cad_box(b, page) for b in excluded]
                 page["extent"] = page.pop("cad_extent")
+        warnings.extend(f"{note} Pages {', '.join(found)}." for note, found in skipped.items())
     candidates, furniture = _sheet_furniture(candidates, pages)
     if furniture:
         warnings.append(

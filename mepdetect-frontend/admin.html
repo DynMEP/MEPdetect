@@ -8,8 +8,8 @@
     <title>Admin Dashboard - MEPdetect</title>
     <link rel="stylesheet" href="/css/mepdetect.css?v=2">
     <link rel="stylesheet" href="/css/app.css?v=2">
-    <link rel="stylesheet" href="/css/autolearn.css?v=3">
-    <script src="/js/autolearn.js?v=3" defer></script>
+    <link rel="stylesheet" href="/css/autolearn.css?v=4">
+    <script src="/js/autolearn.js?v=5" defer></script>
     <script src="/assets/branding.js?v=2"></script>
     <script src="/js/apply-branding.js" defer></script>
 </head>
@@ -105,14 +105,17 @@
                     <div id="al-drawings" class="al-table"></div>
                 </div>
                 <div class="section" id="al-region-panel" hidden>
-                    <h2 class="section-title">Select legend region</h2>
-                    <p>Drag around one symbol without its label, or mark an area to exclude from counting.</p>
+                    <h2 class="section-title">Mark legend regions</h2>
+                    <p>Drag around one symbol without its label, describe it and add it to the list. Mark every symbol you need, then extract once: each extraction searches all sheets again.</p>
                     <div class="al-preview"><canvas id="al-canvas" aria-label="Drawing page for legend region selection"></canvas></div>
                     <div class="al-row">
                         <label>Zoom<select id="al-zoom"><option value="1">Fit</option><option value="2">2x</option><option value="4">4x</option><option value="6">6x</option></select></label>
                         <label>Region<select id="al-region-type"><option value="symbol">Reference</option><option value="exclude">Exclude</option></select></label>
-                        <label>Description<input id="al-description" maxlength="512"></label>
-                        <button class="btn btn-primary" id="al-apply-region" disabled>Extract selected region</button><button class="btn" id="al-close-region">Close</button></div>
+                        <label>Description<input id="al-description" maxlength="512" placeholder="Enter adds to the list"></label>
+                        <button class="btn" id="al-add-region" type="button" disabled>Add to list</button>
+                        <button class="btn btn-primary" id="al-apply-region" type="button" disabled>Extract</button><button class="btn" id="al-close-region" type="button">Close</button></div>
+                    <p class="al-key"><span data-state="symbol">Reference</span><span data-state="exclude">Exclude</span><span data-state="pending">New</span><span data-state="removed">To remove</span></p>
+                    <ol id="al-region-list" class="al-region-list"></ol>
                 </div>
                 <div class="section">
                     <div class="section-header"><h2 class="section-title">Symbol library and review</h2>

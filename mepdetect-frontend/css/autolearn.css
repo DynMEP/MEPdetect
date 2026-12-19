@@ -40,3 +40,10 @@
 #al-summary, #al-prerequisites, #al-resources { margin: .7rem 0; line-height: 1.5; }
 #section-autolearn select { max-width: min(34ch, 80vw); }
 #section-autolearn img:not([src]) { visibility: hidden; }
+.al-key { display: flex; gap: 1rem; font-size: .82rem; margin: .6rem 0 0; }
+.al-key span::before { content: ''; display: inline-block; width: .9rem; height: .6rem; margin-right: .3rem; border: 2px solid currentColor; }
+#al-region-panel [data-state=symbol] { color: #15803d; } #al-region-panel [data-state=exclude] { color: #b91c1c; }
+#al-region-panel [data-state=pending] { color: #1952cf; } #al-region-panel [data-state=removed] { color: #94a3b8; text-decoration: line-through; }
+.al-region-list { max-height: 16rem; overflow-y: auto; margin: .5rem 0 0; padding-left: 1.6rem; font-size: .86rem; }
+.al-region-list li { margin: .2rem 0; overflow-wrap: anywhere; }
+.al-region-list li .btn { text-decoration: none; }

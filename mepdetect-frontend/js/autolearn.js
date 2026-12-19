@@ -240,6 +240,8 @@
             return [j.id, j.kind, j.status, j.progress == null ? empty : j.progress + '%', j.error, actions];
         }), 'No queued jobs.');
         drawModels();
+        // Saved regions change when an extraction finishes.
+        if (preview) render();
         table(byId('audit'), ['Time', 'Action', 'Details'], state.audit.map(e =>
             [e.created || e.timestamp, e.action || e.event, typeof e.detail === 'object' ? JSON.stringify(e.detail) : e.detail]),
             'No audit events.');
@@ -301,21 +303,29 @@
     });
     onSubmit('generate', (_, form) => mutate('generate', Object.fromEntries([...new FormData(form)].map(([k,v]) => [k, Number(v)]))));
     onSubmit('train', (_, form) => mutate('train', {dataset_id: form.elements.dataset_id.value, epochs: Number(form.elements.epochs.value), corpus_id: form.elements.corpus_id.value, trials: Number(form.elements.trials.value)}));
-    let preview, start, end, drawing, selectedPage;
+    // Region marking. Each extraction searches every sheet again, so regions are
+    // collected in a list and sent together: new references, exclusions and the
+    // saved regions to remove.
+    let preview, start, end, drawing, selectedPage, pending = [], removals = [];
     const canvas = byId('canvas'), ctx = canvas.getContext('2d');
+    const tones = {symbol: '#15803d', exclude: '#b91c1c', pending: '#1952cf', removed: '#94a3b8'};
+    const same = (a, b) => a.page === b.page && a.bbox.every((v, i) => Math.abs(v - b.bbox[i]) < 0.01);
+    const saved = () => state?.drawings.find(d => d.id === drawing?.id)?.marked_regions || [];
+    const extracting = () => (state?.jobs || []).some(j => j.kind === 'extract' && ['queued', 'running'].includes(j.status));
     function closeRegion() {
         preview?.close(); preview = start = end = drawing = selectedPage = undefined;
-        canvas.width = canvas.height = 1; byId('region-panel').hidden = true;
+        pending = []; removals = [];
+        canvas.width = canvas.height = 1; byId('region-panel').hidden = true; byId('region-list').replaceChildren();
     }
     async function region(d, page) {
+        const keep = drawing?.id === d.id ? [pending, removals] : [[], []];
         closeRegion();
+        [pending, removals] = keep;
         preview = await createImageBitmap(await request('images/' + page.id, 'GET', null, true));
-        byId('description').value = '';
         drawing = d; selectedPage = page;
         canvas.width = preview.width; canvas.height = preview.height;
-        ctx.drawImage(preview, 0, 0);
-        zoom();
-        byId('apply-region').disabled = true; byId('region-panel').hidden = false;
+        zoom(); render();
+        byId('region-panel').hidden = false;
         byId('region-panel').scrollIntoView({block: 'start'});
     }
     // Legend symbols are a few pixels wide at fit-to-width. Scaling the canvas
@@ -325,41 +335,98 @@
         canvas.style.maxWidth = factor > 1 ? 'none' : '';
         canvas.style.width = factor > 1 ? factor * 100 + '%' : '';
     }
-    byId('zoom').onchange = zoom;
+    byId('zoom').onchange = () => { zoom(); if (preview) render(); };
+    function toPage([x, y]) {
+        const [x0, y0, x1, y1] = selectedPage.extent;
+        return [x0 + x * (x1 - x0), selectedPage.coordinate_system === 'cad_world' ? y1 - y * (y1 - y0) : y0 + y * (y1 - y0)];
+    }
+    function toCanvas(bbox) {
+        const [x0, y0, x1, y1] = selectedPage.extent, cad = selectedPage.coordinate_system === 'cad_world';
+        const xs = [bbox[0], bbox[2]].map(x => (x - x0) / (x1 - x0) * canvas.width);
+        const ys = [bbox[1], bbox[3]].map(y => (cad ? (y1 - y) : (y - y0)) / (y1 - y0) * canvas.height);
+        return [Math.min(...xs), Math.min(...ys), Math.abs(xs[1] - xs[0]), Math.abs(ys[1] - ys[0])];
+    }
+    function render() {
+        ctx.drawImage(preview, 0, 0);
+        // 1.5 screen pixels at any zoom: thick canvas strokes hide small symbols.
+        const width = 1.5 * canvas.width / (canvas.clientWidth || canvas.width);
+        const rows = saved().map(r => [r, removals.some(k => same(k, r)) ? 'removed' : r.kind])
+            .concat(pending.map(r => [r, 'pending']));
+        for (const [r, tone] of rows) {
+            if (r.page !== selectedPage.page) continue;
+            ctx.setLineDash(tone === 'removed' ? [width * 3, width * 2] : []);
+            ctx.strokeStyle = tones[tone]; ctx.lineWidth = width;
+            ctx.strokeRect(...toCanvas(r.bbox));
+        }
+        ctx.setLineDash([width * 2, width]);
+        if (start && end) {
+            ctx.strokeStyle = tones.pending; ctx.lineWidth = width;
+            ctx.strokeRect(start[0] * canvas.width, start[1] * canvas.height,
+                (end[0] - start[0]) * canvas.width, (end[1] - start[1]) * canvas.height);
+        }
+        ctx.setLineDash([]);
+        list();
+    }
+    function list() {
+        const host = byId('region-list'), items = [];
+        const label = r => 'Page ' + r.page + ': ' + (r.kind === 'exclude' ? 'exclude' : r.description);
+        for (const r of saved()) {
+            const removed = removals.some(k => same(k, r));
+            const row = node('li', label(r)); row.dataset.state = removed ? 'removed' : r.kind;
+            const button = node('button', removed ? 'Keep' : 'Remove'); button.type = 'button'; button.className = 'btn btn-sm';
+            button.onclick = () => {
+                removals = removed ? removals.filter(k => !same(k, r)) : [...removals, {page: r.page, bbox: r.bbox}];
+                render();
+            };
+            row.append(' ', button); items.push(row);
+        }
+        pending.forEach((r, i) => {
+            const row = node('li', label(r) + ' (new)'); row.dataset.state = 'pending';
+            const button = node('button', 'Undo'); button.type = 'button'; button.className = 'btn btn-sm';
+            button.onclick = () => { pending.splice(i, 1); render(); };
+            row.append(' ', button); items.push(row);
+        });
+        host.replaceChildren(...items);
+        const changes = pending.length + removals.length, running = extracting();
+        byId('apply-region').disabled = !changes || running;
+        byId('apply-region').textContent = 'Extract (' + pending.length + ' new, ' + removals.length + ' removed)';
+        byId('apply-region').title = running ? 'Wait for the running extraction: it would overwrite this list.' : '';
+        byId('add-region').disabled = !(start && end && start[0] !== end[0] && start[1] !== end[1]);
+    }
     function point(e) {
         const box = canvas.getBoundingClientRect(), clamp = x => Math.max(0, Math.min(1, x));
         return [clamp((e.clientX - box.left) / box.width), clamp((e.clientY - box.top) / box.height)];
     }
-    canvas.onpointerdown = e => {
-        canvas.setPointerCapture(e.pointerId); start = end = point(e); byId('apply-region').disabled = true;
-    };
-    function drawSelection(e) {
-        end = point(e); ctx.drawImage(preview, 0, 0);
-        ctx.strokeStyle = '#1952cf'; ctx.lineWidth = Math.max(2, canvas.width / 450);
-        ctx.strokeRect(start[0] * canvas.width, start[1] * canvas.height,
-            (end[0]-start[0])*canvas.width, (end[1]-start[1])*canvas.height);
-    }
-    canvas.onpointermove = e => { if (canvas.hasPointerCapture(e.pointerId)) drawSelection(e); };
+    canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); start = end = point(e); render(); };
+    canvas.onpointermove = e => { if (canvas.hasPointerCapture(e.pointerId)) { end = point(e); render(); } };
     canvas.onpointerup = e => {
         if (!canvas.hasPointerCapture(e.pointerId)) return;
-        drawSelection(e); canvas.releasePointerCapture(e.pointerId);
-        byId('apply-region').disabled = start[0] === end[0] || start[1] === end[1];
+        end = point(e); canvas.releasePointerCapture(e.pointerId); render();
+        if (byId('region-type').value === 'symbol') byId('description').focus();
     };
-    byId('close-region').onclick = closeRegion;
-    byId('apply-region').onclick = () => perform(async () => {
-        const [x0,y0,x1,y1] = selectedPage.extent;
-        const map = ([x,y]) => [x0 + x*(x1-x0),
-            selectedPage.coordinate_system === 'cad_world' ? y1 - y*(y1-y0) : y0 + y*(y1-y0)];
-        const [a,b] = [map(start), map(end)];
-        const bbox = [Math.min(a[0],b[0]), Math.min(a[1],b[1]), Math.max(a[0],b[0]), Math.max(a[1],b[1])];
-        const row = {page: selectedPage.page, bbox};
+    function addRegion() {
+        if (!start || !end || start[0] === end[0] || start[1] === end[1]) throw Error('Drag a box on the page first.');
+        const [a, b] = [toPage(start), toPage(end)];
+        const row = {page: selectedPage.page, bbox: [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]};
         if (byId('region-type').value === 'exclude') row.kind = 'exclude';
         else {
             row.description = byId('description').value.trim();
             if (!row.description) throw Error('Enter the symbol description.');
         }
-        await mutate('drawings/' + drawing.id + '/extract', {regions:[row]});
+        pending = pending.filter(r => !same(r, row)).concat([row]);
+        start = end = undefined; byId('description').value = '';
+        render(); message(pending.length + ' new region(s) in the list.');
+    }
+    byId('add-region').onclick = () => perform(async () => addRegion());
+    byId('description').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); perform(async () => addRegion()); } };
+    byId('close-region').onclick = () => {
+        if ((pending.length || removals.length) && !confirm('Discard the regions in the list?')) return;
         closeRegion();
+    };
+    byId('apply-region').onclick = () => perform(async () => {
+        if (extracting()) throw Error('Wait for the running extraction to finish.');
+        await mutate('drawings/' + drawing.id + '/extract', {regions: pending, remove: removals});
+        pending = []; removals = []; render();
+        message('Extraction queued. Saved regions update when it finishes.');
     });
 })();
-

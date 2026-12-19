@@ -190,6 +190,7 @@ def read_pages(path: Path, warnings, ocr=True):
                     for p in paths
                 ]
                 method = "native_pdf"
+                native = len(lines)
                 if ocr and (
                     not lines
                     or (
@@ -209,6 +210,9 @@ def read_pages(path: Path, warnings, ocr=True):
                         coordinate_system="pdf_points",
                         method=method,
                         render_scale=scale,
+                        # OCR lines follow the native ones. OCR reads symbols as
+                        # words, so look-alike checks use native text only.
+                        native_lines=native,
                     ),
                 )
     elif path.suffix.lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff"}:

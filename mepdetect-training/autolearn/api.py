@@ -123,8 +123,15 @@ def state(directory: Directory):
         result.update(can_rollback=bool(cfg["history"]), active=cfg["active"])
         for kind in ("symbols", "candidates", "datasets", "drawings", "corpora", "models"):
             result[kind] = [public(r) for r in items(db, kind) if not r.get("superseded")]
+        saved = {r["id"]: r.get("regions", []) for r in items(db, "drawings")}
         for drawing in result["drawings"]:
             drawing["pages"] = [public(p) for p in drawing.get("pages", [])]
+            # Regions are operator input: page, box, kind and description only.
+            drawing["marked_regions"] = [
+                dict(page=r["page"], bbox=r["bbox"], kind=r.get("kind", "symbol"),
+                     description=r.get("description", ""))
+                for r in saved.get(drawing["id"], [])
+            ]
         for model in result["models"]:
             model["active"] = model["id"] == cfg["active"]
         result["jobs"] = [

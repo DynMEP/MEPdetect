@@ -44,6 +44,64 @@ def iou(a, b):
     return overlap / max(1e-6, area - overlap)
 
 
+class ProposalBudget(ValueError):
+    """One reference matches too much of a page to be a symbol (a bare line or box)."""
+
+
+def ink(gray):
+    """Mean of the darkest 2 % of pixels: the stroke tone, whatever the symbol's size."""
+    values = np.sort(gray.ravel())
+    return float(values[: max(3, values.size // 50)].mean()) if values.size else 255.0
+
+
+def letters(text):
+    """Tag signature: its letters, or '#' for a numeric tag. T3 and T12 share 'T'."""
+    signature = "".join(ch for ch in text.upper() if ch.isalpha())
+    return signature or ("#" if any(ch.isdigit() for ch in text) else "")
+
+
+class TextIndex:
+    def __init__(self, lines):
+        self.lines = lines
+        self.cells = defaultdict(list)
+        for n, (_, b) in enumerate(lines):
+            for x in range(int(b[0] // 64), int(b[2] // 64) + 1):
+                for y in range(int(b[1] // 64), int(b[3] // 64) + 1):
+                    self.cells[(x, y)].append(n)
+
+    def near(self, box):
+        found = {
+            n
+            for x in range(int(box[0] // 64), int(box[2] // 64) + 1)
+            for y in range(int(box[1] // 64), int(box[3] // 64) + 1)
+            for n in self.cells.get((x, y), ())
+        }
+        return [self.lines[n] for n in sorted(found) if intersect(self.lines[n][1], box) > 0]
+
+
+def plausible(symbol, reference_ink, box, gray, scale, text, words=True):
+    """Reject look-alikes that a correlation score cannot tell apart.
+
+    A grey background wall correlates with a black symbol of the same shape, a
+    word or table cell with a tag box. The symbol's own stroke tone and its tag
+    text separate them.
+    """
+    patch = crop(gray, box, scale)
+    if not patch.size or ink(patch) > reference_ink + 100:
+        return False
+    nearby = text.near(box)
+    tags = {letters(t) for t in symbol.get("embedded_text") or []} - {""}
+    if tags:
+        return any(
+            letters(t) in tags and intersect(b, box) >= 0.5 * (b[2] - b[0]) * (b[3] - b[1])
+            for t, b in nearby
+        )
+    if not words:
+        return True
+    area = max(1e-6, (box[2] - box[0]) * (box[3] - box[1]))
+    return sum(intersect(b, box) for _, b in nearby) / area < 0.3
+
+
 def templates(gray, template, rotations, scales, check=None):
     for angle in rotations:
         rotated = np.ascontiguousarray(np.rot90(template, k=angle // 90))
@@ -66,7 +124,7 @@ def templates(gray, template, rotations, scales, check=None):
                     )
                     ys, xs = np.where(maxima)
                     if len(xs) > 2048:
-                        raise ValueError(
+                        raise ProposalBudget(
                             "Template proposal budget exceeded; narrow sheet selection"
                         )
                     for yy, xx in zip(ys, xs):
@@ -144,6 +202,22 @@ def _compare(ref, observed, angles):
         distance = max(d.min(axis=0).max(), d.min(axis=1).max())
         best = min(best, (float(distance), angle))
     return best
+
+
+def _covers(ref, observed, angle):
+    """Distance from the worst reference edge to its nearest observed edge.
+
+    One-sided: the page may add strokes (a G or WP mark, a wire), but every
+    stroke of the legend symbol must be there.
+    """
+    source, fill = ref
+    actual, other_fill = observed
+    for _ in range(angle // 90 % 4):
+        source = np.stack([source[..., 1], -source[..., 0]], axis=-1)
+    direct = np.abs(source[:, None] - actual).max(axis=(2, 3))
+    reverse = np.abs(source[:, None] - actual[:, ::-1]).max(axis=(2, 3))
+    d = np.minimum(direct, reverse) + (fill[:, None] != other_fill[None, :])
+    return float(d.min(axis=1).max())
 
 
 def _place(ref, anchor, found, quarter, scale):
@@ -251,6 +325,61 @@ class GeometryIndex:
                 distance, angle = _compare(expected, observed, [quarter * 90])
                 if distance <= 0.065:
                     yield box, sx, angle, 1 - 3 * distance
+
+    def tagged(self, symbol, lines):
+        """Match a tag box (T3, CP, VFD) through its text, then check its strokes.
+
+        Tags change between instances (T3, T1, T12), so the text gives position and
+        scale only; the outline must still match the legend's geometry.
+        """
+        paths = [p for p in symbol.get("vector") or [] if p["type"] != "INSERT"]
+        texts = symbol.get("embedded_text") or []
+        boxes = symbol.get("embedded_text_boxes") or []
+        if not paths or not texts or len(boxes) != len(texts):
+            return
+        ref = symbol["bbox"]
+        # Compare outlines in their own frame: the hand-drawn region adds margin.
+        strokes = union([p["bbox"] for p in paths])
+        expected = geometry_signature(paths, strokes)
+        if expected is None or min(strokes[2] - strokes[0], strokes[3] - strokes[1]) <= 0:
+            return
+        tag, anchor = max(zip(texts, boxes), key=lambda tb: len(letters(tb[0])))
+        signature, height = letters(tag), anchor[3] - anchor[1]
+        if not signature or height <= 0:
+            return
+        expected_key = _key(paths)
+        cx, cy = (anchor[0] + anchor[2]) / 2, (anchor[1] + anchor[3]) / 2
+        for text, b in lines:
+            if letters(text) != signature:
+                continue
+            factor = (b[3] - b[1]) / height
+            if not 0.6 <= factor <= 1.6:
+                continue
+            x, y = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            box = [
+                x + (ref[0] - cx) * factor,
+                y + (ref[1] - cy) * factor,
+                x + (ref[2] - cx) * factor,
+                y + (ref[3] - cy) * factor,
+            ]
+            # A longer tag (T12 for T3) can widen its box a little.
+            margin = 0.08 * max(box[2] - box[0], box[3] - box[1])
+            neighbors = self.query([box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin])
+            if _key(neighbors) != expected_key:
+                continue
+            found = union([p["bbox"] for p in neighbors])
+            observed = geometry_signature(neighbors, found)
+            if observed is None:
+                continue
+            distance, _ = _compare(expected, observed, [0])
+            if distance <= 0.065:
+                k = (found[2] - found[0]) / (strokes[2] - strokes[0])
+                yield [
+                    found[0] + (ref[0] - strokes[0]) * k,
+                    found[1] + (ref[1] - strokes[1]) * k,
+                    found[2] + (ref[2] - strokes[2]) * k,
+                    found[3] + (ref[3] - strokes[3]) * k,
+                ], k, 0, 1 - 3 * distance
 
 
 def calibrate(verified, precision_target=0.95, min_support=10):
@@ -374,13 +503,21 @@ def match_page(
     rotations=(0, 90, 180, 270),
     scales=(0.75, 1.0, 1.25),
     use_embedding=True,
+    notes=None,
+    per_symbol=3000,
 ):
-    """Combine competing symbols at one location before removing duplicates."""
+    """Combine competing symbols at one location before removing duplicates.
+
+    notes, when given, collects one line per reference skipped on this page.
+    """
     scale = page["render_scale"]
     detections = []
     index = GeometryIndex(vectors)
+    text = TextIndex(lines[: page.get("native_lines", len(lines))])
+    # On a scanned sheet every line is OCR, which also reads symbols as words.
+    words = page.get("method") != "ocr"
 
-    def add(symbol, box, score, method, angle=0, factor=1):
+    def add(found, symbol, box, score, method, angle=0, factor=1):
         if (
             not inside(box, page["extent"])
             or any(intersect(box, b) > 0 for b in excluded)
@@ -389,52 +526,101 @@ def match_page(
             return
         if max(box[2] - box[0], box[3] - box[1]) * scale > 2048:
             return
-        if len(detections) >= 30000:
-            raise ValueError("Page exceeds proposal budget")
-        detections.append((score, list(box), symbol, method, angle, factor))
+        if method != "cad_block" and not plausible(
+            symbol, found["ink"], box, gray, scale, text, words
+        ):
+            return
+        if method == "template_ncc" and found["shape"] is not None:
+            # On a vector sheet a picture match must be backed by the strokes.
+            neighbors = index.query(box)
+            observed = geometry_signature(neighbors, box) if neighbors else None
+            if observed is None or _covers(found["shape"], observed, angle) > 0.12:
+                return
+        if len(found["rows"]) >= per_symbol:
+            raise ProposalBudget(symbol.get("description") or symbol.get("id"))
+        found["rows"].append((score, list(box), symbol, method, angle, factor))
 
     for symbol, reference in symbols:
         if check:
             check()
-        # PDF point scales cannot be transferred to drawings in arbitrary CAD or raster units.
-        same_units = symbol.get("coordinate_system") == page["coordinate_system"]
-        source_scale = symbol.get("render_scale", scale) if same_units else scale
-        factors = [f * scale / source_scale for f in scales]
-        if "template_ncc" in methods:
-            for box, score, angle, factor in templates(gray, reference, rotations, factors, check):
-                add(
-                    symbol,
-                    [v / scale for v in box],
-                    score,
-                    "template_ncc",
-                    angle,
-                    factor * source_scale / scale,
+        found = dict(rows=[], ink=ink(reference) if reference is not None and reference.size else 0,
+                     shape=_strokes(symbol, page))
+        try:
+            _search(symbol, reference, found, add, gray, page, vectors, lines, index, check,
+                    methods, rotations, scales)
+        except ProposalBudget:
+            # A bare line or box matches everywhere. Skip it here, keep the rest.
+            if notes is not None:
+                notes.append(
+                    f"Reference '{(symbol.get('description') or symbol.get('id', ''))[:60]}' "
+                    "matches too much of the page to be a symbol; mark a more specific region."
                 )
-        if page["coordinate_system"] == "pdf_points" and "pdf_vector" in methods:
-            for box, factor, angle, score in index.proposals(symbol, rotations):
-                add(symbol, box, score, "pdf_vector", angle, factor)
-        if page["coordinate_system"] == "cad_world" and "cad_block" in methods:
-            block = min(
-                (v for v in symbol["vector"] if v["type"] == "INSERT"),
-                key=lambda v: len(v["parents"]),
-                default=None,
-            )
-            if block is None or not block.get("definition_hash"):
-                continue
-            for ref in vectors:
-                if (
-                    ref["name"] == block["name"]
-                    and ref["definition_hash"] == block["definition_hash"]
-                ):
-                    add(
-                        symbol,
-                        ref["bbox"],
-                        1.0,
-                        "cad_block",
-                        ref["rotation"],
-                        abs(ref["scales"][0]),
-                    )
+            continue
+        if len(detections) + len(found["rows"]) > 30000:
+            raise ValueError("Page exceeds proposal budget")
+        detections.extend(found["rows"])
+    return _resolve(detections, gray, page, symbols, excluded, vectors, lines, teacher,
+                    encoder, thresholds, check, methods, use_embedding)
 
+
+def _strokes(symbol, page):
+    """Legend strokes to check picture matches against, on vector PDF sheets only."""
+    if page["coordinate_system"] != "pdf_points" or symbol.get("coordinate_system") != "pdf_points":
+        return None
+    paths = [p for p in symbol.get("vector") or [] if p["type"] != "INSERT"]
+    return geometry_signature(paths, symbol["bbox"]) if paths else None
+
+
+def _search(symbol, reference, found, add, gray, page, vectors, lines, index, check,
+            methods, rotations, scales):
+    scale = page["render_scale"]
+    # PDF point scales cannot be transferred to drawings in arbitrary CAD or raster units.
+    same_units = symbol.get("coordinate_system") == page["coordinate_system"]
+    source_scale = symbol.get("render_scale", scale) if same_units else scale
+    factors = [f * scale / source_scale for f in scales]
+    if "template_ncc" in methods:
+        for box, score, angle, factor in templates(gray, reference, rotations, factors, check):
+            add(
+                found,
+                symbol,
+                [v / scale for v in box],
+                score,
+                "template_ncc",
+                angle,
+                factor * source_scale / scale,
+            )
+    if page["coordinate_system"] == "pdf_points" and "pdf_vector" in methods:
+        for box, factor, angle, score in index.proposals(symbol, rotations):
+            add(found, symbol, box, score, "pdf_vector", angle, factor)
+        for box, factor, angle, score in index.tagged(symbol, lines):
+            add(found, symbol, box, score, "pdf_vector", angle, factor)
+    if page["coordinate_system"] == "cad_world" and "cad_block" in methods:
+        block = min(
+            (v for v in symbol["vector"] if v["type"] == "INSERT"),
+            key=lambda v: len(v["parents"]),
+            default=None,
+        )
+        if block is None or not block.get("definition_hash"):
+            return
+        for ref in vectors:
+            if (
+                ref["name"] == block["name"]
+                and ref["definition_hash"] == block["definition_hash"]
+            ):
+                add(
+                    found,
+                    symbol,
+                    ref["bbox"],
+                    1.0,
+                    "cad_block",
+                    ref["rotation"],
+                    abs(ref["scales"][0]),
+                )
+
+
+def _resolve(detections, gray, page, symbols, excluded, vectors, lines, teacher, encoder,
+             thresholds, check, methods, use_embedding):
+    scale = page["render_scale"]
     predictions = teacher(gray) if teacher else []
     output = []
     for n, (box, classes) in enumerate(_groups(detections)):
