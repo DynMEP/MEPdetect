@@ -625,3 +625,28 @@ def test_picture_match_needs_strokes_on_vector_sheets(tmp_path):
     hits = [c["bbox"] for c in result["candidates"] if c["page"] == 2]
     assert len(hits) == 1
     assert abs((hits[0][0] + hits[0][2]) / 2 - 52) < 4 and abs((hits[0][1] + hits[0][3]) / 2 - 50) < 4
+
+
+def test_description_read_beside_and_inside_a_box(tmp_path):
+    from autolearn.vision_pages import pdf_words, text_beside, text_inside
+
+    path = tmp_path / "legend.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        page.draw_circle((30, 40), 5)
+        page.insert_text((44, 39), "P", fontsize=6)  # a tag next to the symbol
+        page.insert_text((80, 40), "MANUAL MOTOR STARTER WITH", fontsize=8)
+        page.insert_text((80, 49), "PILOT LIGHT.", fontsize=8)
+        page.insert_text((80, 58), '"TC" DENOTES TIME CLOCK.', fontsize=8)  # tight: same block
+        page.insert_text((80, 67), "125 VOLT DUPLEX RECEPTACLE", fontsize=8)
+        page.insert_text((80, 76), "ABOVE COUNTER.", fontsize=8)
+        page.draw_circle((30, 64), 5)
+        page.insert_text((80, 120), "JUNCTION BOX", fontsize=8)  # next row, after a gap
+        page.draw_rect(fitz.Rect(25, 110, 35, 120))
+        doc.save(str(path))
+    words = pdf_words(path, 1)
+    assert text_beside(words, [24, 34, 36, 46]) == "MANUAL MOTOR STARTER WITH PILOT LIGHT."
+    assert text_beside(words, [24, 58, 36, 70]) == "125 VOLT DUPLEX RECEPTACLE ABOVE COUNTER."
+    assert text_beside(words, [24, 109, 36, 121]) == "JUNCTION BOX"
+    assert text_beside(words, [300, 200, 310, 210]) == ""
+    assert text_inside(words, [78, 60, 250, 80]) == "125 VOLT DUPLEX RECEPTACLE ABOVE COUNTER."

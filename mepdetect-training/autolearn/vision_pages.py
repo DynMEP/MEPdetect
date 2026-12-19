@@ -139,6 +139,81 @@ def serial(value):
     return [serial(element) for element in value]
 
 
+def pdf_words(path: Path, number):
+    """Native words of one PDF page, in the unrotated coordinates of the preview."""
+    with fitz.open(str(path)) as doc:
+        if not doc.is_pdf or doc.needs_pass or not 1 <= number <= len(doc):
+            raise ValueError("Unknown PDF page")
+        page = doc[number - 1]
+        page.set_rotation(0)  # In-memory page; the input file is never saved.
+        return [(list(w[:4]), w[4], tuple(w[5:8])) for w in page.get_text("words")]
+
+
+def _text_lines(words):
+    """Group words by the PDF's own block and line numbers, in reading order."""
+    lines = {}
+    for box, text, (block, line, _) in sorted(words, key=lambda w: w[2]):
+        if (block, line) in lines:
+            row = lines[(block, line)]
+            row[0] = union([row[0], box])
+            row[1] += " " + text
+        else:
+            lines[(block, line)] = [list(box), text]
+    return list(lines.values())
+
+
+def text_inside(words, box):
+    """Words whose centre lies in the box, read line by line."""
+    chosen = [
+        w
+        for w in words
+        if box[0] <= (w[0][0] + w[0][2]) / 2 <= box[2] and box[1] <= (w[0][1] + w[0][3]) / 2 <= box[3]
+    ]
+    return " ".join(t for _, t in sorted(_text_lines(chosen), key=lambda r: (r[0][1], r[0][0])))[:512]
+
+
+def text_beside(words, box):
+    """The legend paragraph to the right of a symbol box.
+
+    Start from the line nearest the symbol's centre in the next column, then
+    follow lines with the same left edge while the line spacing stays tight.
+    A wider gap starts the next legend row.
+    """
+    lines = _text_lines(words)
+    size = max(box[3] - box[1], 4.0)
+    centre = (box[1] + box[3]) / 2
+    reach = max(150.0, 12 * size)
+    near = [
+        r
+        for r in lines
+        if box[2] - 1 <= r[0][0] <= box[2] + reach
+        and r[0][1] - size <= centre <= r[0][3] + size
+        and len(r[1].strip()) > 2  # a tag beside the symbol (P, a, 2) is not its description
+    ]
+    if not near:
+        return ""
+    first = min(near, key=lambda r: abs((r[0][1] + r[0][3]) / 2 - centre) + 0.2 * (r[0][0] - box[2]))
+    column = sorted((r for r in lines if abs(r[0][0] - first[0][0]) <= 3), key=lambda r: r[0][1])
+    k = column.index(first)
+    height = first[0][3] - first[0][1]
+    start = end = k
+
+    def joined(upper, lower):
+        # Tight rows: a sentence ending above a line that opens like an entry
+        # (125 VOLT..., "TC" DENOTES...) separates two legend entries.
+        a, b = column[upper], column[lower]
+        return b[0][1] - a[0][3] < 0.5 * height and not (
+            a[1].rstrip().endswith(".") and b[1].lstrip()[:1] in '0123456789"'
+        )
+
+    while start > 0 and column[start - 1][0][1] >= box[1] - 4 * height and joined(start - 1, start):
+        start -= 1
+    while end + 1 < len(column) and joined(end, end + 1):
+        end += 1
+    rows = column[max(start, k - 5) : min(end, k + 5) + 1]
+    return " ".join(" ".join(t.split()) for _, t in rows)[:512]
+
+
 def read_pages(path: Path, warnings, ocr=True):
     """Use unrotated coordinates throughout; the preview matches those coordinates."""
     if path.suffix.lower() == ".dxf":

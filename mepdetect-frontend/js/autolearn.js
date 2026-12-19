@@ -316,6 +316,8 @@
     // collected in a list and sent together: new references, exclusions and the
     // saved regions to remove.
     let preview, start, end, drawing, selectedPage, focus, pending = [], removals = [];
+    // Description help: a suggestion read beside the symbol, or text picked with a box.
+    let picking, held, suggested = '';
     const canvas = byId('canvas'), ctx = canvas.getContext('2d');
     const tones = {symbol: '#15803d', exclude: '#b91c1c', pending: '#1952cf', removed: '#94a3b8', focus: '#ea580c',
         proposal: '#7c3aed', accepted: '#0d9488', rejected: '#94a3b8'};
@@ -323,7 +325,8 @@
     const saved = () => state?.drawings.find(d => d.id === drawing?.id)?.marked_regions || [];
     const extracting = () => (state?.jobs || []).some(j => j.kind === 'extract' && ['queued', 'running'].includes(j.status));
     function closeRegion() {
-        preview?.close(); preview = start = end = drawing = selectedPage = focus = undefined;
+        preview?.close(); preview = start = end = drawing = selectedPage = focus = picking = held = undefined;
+        suggested = ''; byId('pick-text').classList.remove('btn-primary');
         pending = []; removals = [];
         canvas.width = canvas.height = 1; byId('region-panel').hidden = true; byId('region-list').replaceChildren();
     }
@@ -412,7 +415,8 @@
         byId('apply-region').disabled = !changes || running;
         byId('apply-region').textContent = 'Extract (' + pending.length + ' new, ' + removals.length + ' removed)';
         byId('apply-region').title = running ? 'Wait for the running extraction: it would overwrite this list.' : '';
-        byId('add-region').disabled = !(start && end && start[0] !== end[0] && start[1] !== end[1]);
+        byId('add-region').disabled = picking || !(start && end && start[0] !== end[0] && start[1] !== end[1]);
+        byId('pick-text').disabled = selectedPage?.coordinate_system !== 'pdf_points';
     }
     function locate(entry) {
         const d = state.drawings.find(x => x.id === entry.drawing_id);
@@ -435,24 +439,69 @@
         const box = canvas.getBoundingClientRect(), clamp = x => Math.max(0, Math.min(1, x));
         return [clamp((e.clientX - box.left) / box.width), clamp((e.clientY - box.top) / box.height)];
     }
-    canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); start = end = point(e); render(); };
+    canvas.onpointerdown = e => {
+        canvas.setPointerCapture(e.pointerId);
+        if (picking && !held) held = [start, end];
+        start = end = point(e); render();
+    };
     canvas.onpointermove = e => { if (canvas.hasPointerCapture(e.pointerId)) { end = point(e); render(); } };
     canvas.onpointerup = e => {
         if (!canvas.hasPointerCapture(e.pointerId)) return;
-        end = point(e); canvas.releasePointerCapture(e.pointerId); render();
-        if (byId('region-type').value === 'symbol') byId('description').focus();
+        end = point(e); canvas.releasePointerCapture(e.pointerId);
+        if (start[0] === end[0] || start[1] === end[1]) { render(); return; }
+        if (picking) {
+            // The text box only reads words; the symbol selection comes back.
+            const box = selectionBox(start, end);
+            [start, end] = held || [undefined, undefined];
+            picking = held = undefined; byId('pick-text').classList.remove('btn-primary'); render();
+            perform(async () => {
+                const text = await readText(box, 'inside');
+                if (!text) throw Error('No PDF text in that box. Type the description.');
+                byId('description').value = suggested = text;
+                byId('description').focus();
+                message('Description taken from the marked text. Edit it if needed.');
+            });
+            return;
+        }
+        render();
+        if (byId('region-type').value !== 'symbol') return;
+        byId('description').focus();
+        if (selectedPage.coordinate_system !== 'pdf_points') return;
+        const description = byId('description');
+        if (description.value.trim() && description.value !== suggested) return;  // keep typed text
+        const box = selectionBox(start, end);
+        perform(async () => {
+            const text = await readText(box, 'beside');
+            description.value = suggested = text;
+            description.focus(); description.select();
+            message(text ? 'Description suggested from the legend text beside the symbol. Edit it if needed.' :
+                'No legend text beside the symbol. Type it or use Pick text.');
+        });
+    };
+    function selectionBox(a, b) {
+        const [p, q] = [toPage(a), toPage(b)];
+        return [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[0], q[0]), Math.max(p[1], q[1])];
+    }
+    async function readText(bbox, mode) {
+        const result = await request('drawings/' + drawing.id + '/text', 'POST', {page: selectedPage.page, bbox, mode});
+        return (result.text || '').trim();
+    }
+    byId('pick-text').onclick = () => {
+        picking = !picking; held = undefined;
+        byId('pick-text').classList.toggle('btn-primary', !!picking);
+        message(picking ? 'Drag a box over the description text on the page.' : '');
+        render();
     };
     function addRegion() {
         if (!start || !end || start[0] === end[0] || start[1] === end[1]) throw Error('Drag a box on the page first.');
-        const [a, b] = [toPage(start), toPage(end)];
-        const row = {page: selectedPage.page, bbox: [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]};
+        const row = {page: selectedPage.page, bbox: selectionBox(start, end)};
         if (byId('region-type').value === 'exclude') row.kind = 'exclude';
         else {
             row.description = byId('description').value.trim();
             if (!row.description) throw Error('Enter the symbol description.');
         }
         pending = pending.filter(r => !same(r, row)).concat([row]);
-        start = end = undefined; byId('description').value = '';
+        start = end = undefined; byId('description').value = suggested = '';
         render(); message(pending.length + ' new region(s) in the list.');
     }
     byId('add-region').onclick = () => perform(async () => addRegion());

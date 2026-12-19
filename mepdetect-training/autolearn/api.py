@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Uploa
 from fastapi.responses import FileResponse
 
 from . import worker
-from .policy import Extraction, Generation, Review, Settings, Training
+from .policy import Extraction, Generation, Review, Settings, TextQuery, Training
 from .registry import activate
 from .store import artifact, audit, enqueue, get, items, now, put, scope, settings, transaction, uid
 
@@ -366,6 +366,24 @@ def review(payload: Review, directory: Directory):
             audit(db, "review." + payload.status, key)
         put(db, "settings", cfg)
     return {"reviewed": len(set(payload.ids))}
+
+
+@router.post("/drawings/{key}/text")
+def text(key: str, payload: TextQuery, directory: Directory):
+    """Read native PDF text to describe a marked symbol. Scanned sheets return none."""
+    from .registry import checked_path
+    from .vision_pages import pdf_words, text_beside, text_inside
+
+    with transaction(directory) as db:
+        drawing = get(db, "drawings", key)
+    page = next((p for p in drawing.get("pages", []) if p["page"] == payload.page), None)
+    if page is None:
+        raise ValueError("Unknown page")
+    if page["coordinate_system"] != "pdf_points":
+        return {"text": ""}
+    words = pdf_words(checked_path(directory, drawing), payload.page)
+    read = text_beside if payload.mode == "beside" else text_inside
+    return {"text": read(words, list(payload.bbox))}
 
 
 @router.get("/drawings/{key}/takeoff")

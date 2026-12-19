@@ -127,6 +127,13 @@ class RegionKey(Payload):
     bbox: tuple[float, float, float, float]
 
 
+class TextQuery(Payload):
+    page: int = Field(ge=1)
+    bbox: tuple[float, float, float, float]
+    # inside: the words in the box; beside: the legend paragraph right of a symbol.
+    mode: Literal["inside", "beside"] = "inside"
+
+
 class Extraction(Payload):
     regions: list[Region] = Field(default_factory=list, max_length=128)
     # Saved regions to drop, named by page and box: indexes could shift under a
