@@ -44,6 +44,18 @@ def iou(a, b):
     return overlap / max(1e-6, area - overlap)
 
 
+# Share of a reference's strokes that must have ink nearby for a picture match
+# without vector strokes to check (scans, raster references). Real matches on a
+# scanned single-line diagram cover 0.98-1.0; circle tags and table cells 0.65-0.77.
+MIN_INK_COVERAGE = 0.9
+# A correlation below WEAK_MATCH (circle tags with a leader line reach 0.67-0.69 and
+# cover 0.90-0.92) needs WEAK_MATCH_COVERAGE.
+WEAK_MATCH, WEAK_MATCH_COVERAGE = 0.72, 0.95
+# Extra template scale on scanned pages, where no vector index can rescale the
+# legend: unit symbols are often drawn about half the size of their legend glyph.
+SCAN_SCALES = (0.55,)
+
+
 class ProposalBudget(ValueError):
     """One reference matches too much of a page to be a symbol (a bare line or box)."""
 
@@ -100,6 +112,27 @@ def plausible(symbol, reference_ink, box, gray, scale, text, words=True):
         return True
     area = max(1e-6, (box[2] - box[0]) * (box[3] - box[1]))
     return sum(intersect(b, box) for _, b in nearby) / area < 0.3
+
+
+def ink_coverage(reference, patch, angle):
+    """Share of the reference's strokes with ink near them in the patch.
+
+    The raster counterpart of `_covers`: a correlation peak on a circle tag or a
+    table rule can score like the symbol, but the symbol's own strokes are not there.
+    Extra strokes in the patch (wires, labels) do not count against it.
+    """
+    if reference is None or not reference.size or not patch.size:
+        return 0.0
+    ref = np.ascontiguousarray(np.rot90(reference, k=int(angle) // 90))
+    ref = cv2.resize(ref, (patch.shape[1], patch.shape[0]), interpolation=cv2.INTER_AREA)
+    level = (255 + ink(ref)) / 2
+    strokes = ref < level
+    if not strokes.any():
+        return 0.0
+    # distance from every pixel to the nearest ink pixel of the patch
+    distance = cv2.distanceTransform((patch >= level).astype(np.uint8), cv2.DIST_L2, 3)
+    reach = max(1.5, 0.08 * min(patch.shape))
+    return float((distance[strokes] <= reach).mean())
 
 
 def templates(gray, template, rotations, scales, check=None):
@@ -513,6 +546,7 @@ def match_page(
     scale = page["render_scale"]
     detections = []
     index = GeometryIndex(vectors)
+    page_scales = tuple(scales) + (SCAN_SCALES if page.get("method") == "ocr" else ())
     text = TextIndex(lines[: page.get("native_lines", len(lines))])
     # On a scanned sheet every line is OCR, which also reads symbols as words.
     words = page.get("method") != "ocr"
@@ -536,6 +570,11 @@ def match_page(
             observed = geometry_signature(neighbors, box) if neighbors else None
             if observed is None or _covers(found["shape"], observed, angle) > 0.12:
                 return
+        if method == "template_ncc" and found["shape"] is None:
+            coverage = ink_coverage(found["reference"], crop(gray, box, scale), angle)
+            # A weak correlation must be confirmed by nearly all of the strokes.
+            if coverage < (MIN_INK_COVERAGE if score >= WEAK_MATCH else WEAK_MATCH_COVERAGE):
+                return
         if len(found["rows"]) >= per_symbol:
             raise ProposalBudget(symbol.get("description") or symbol.get("id"))
         found["rows"].append((score, list(box), symbol, method, angle, factor))
@@ -544,10 +583,10 @@ def match_page(
         if check:
             check()
         found = dict(rows=[], ink=ink(reference) if reference is not None and reference.size else 0,
-                     shape=_strokes(symbol, page))
+                     shape=_strokes(symbol, page), reference=reference)
         try:
             _search(symbol, reference, found, add, gray, page, vectors, lines, index, check,
-                    methods, rotations, scales)
+                    methods, rotations, page_scales)
         except ProposalBudget:
             # A bare line or box matches everywhere. Skip it here, keep the rest.
             if notes is not None:
