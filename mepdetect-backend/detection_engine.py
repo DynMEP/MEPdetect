@@ -12,6 +12,8 @@ from typing import Dict, List, Tuple, Optional
 import torch
 from datetime import datetime
 
+from vector_evidence import text_only
+
 
 # A detector trained on COCO knows people and cars, not receptacles. It is
 # allowed as the public fallback so the open-source code runs without the
@@ -133,7 +135,9 @@ class DetectionEngine:
     async def detect(
         self,
         image_path: Path,
-        save_annotated: bool = True
+        save_annotated: bool = True,
+        source: Optional[Tuple[Path, int]] = None,
+        dpi: Optional[int] = None,
     ) -> Dict:
         """
         Detect symbols in image
@@ -141,6 +145,10 @@ class DetectionEngine:
         Args:
             image_path: Path to input image
             save_annotated: Whether to save annotated image
+            source: (pdf_path, 1-based page) the image was rendered from, if
+                any. On a vector sheet, boxes the PDF shows to be text are
+                dropped (vector_evidence).
+            dpi: Resolution the PDF page was rendered at; needed with source.
             
         Returns:
             Detection results dictionary
@@ -172,11 +180,21 @@ class DetectionEngine:
                 self._keep_confident(self._parse_results(results[0]))
             )
 
+        rejected_as_text = 0
+        if source is not None and dpi:
+            try:
+                flags = text_only(detections, source[0], source[1], dpi)
+                rejected_as_text = sum(flags)
+                detections = [d for d, drop in zip(detections, flags) if not drop]
+            except Exception as e:  # evidence is optional; detection is not
+                print(f"⚠️  Vector evidence unavailable for {image_path.name}: {e}")
+
         # Calculate processing time
         processing_time = (datetime.now() - start_time).total_seconds()
 
         # Prepare output
         output = {
+            "rejected_as_text": rejected_as_text,
             "image_name": image_path.name,
             "image_path": str(image_path),
             "total_detections": len(detections),

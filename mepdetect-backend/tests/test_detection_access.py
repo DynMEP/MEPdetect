@@ -31,7 +31,7 @@ class EmptySheetDetector:
     def __init__(self, **kwargs):
         pass
 
-    async def detect(self, path, save_annotated):
+    async def detect(self, path, save_annotated, source=None, dpi=None):
         return dict(image_name=path.name, image_path=str(path), total_detections=0, class_counts={},
                     detections=[], confidences=[])
 

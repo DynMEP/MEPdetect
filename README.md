@@ -179,6 +179,11 @@ Split the annotated windows by project before using them: windows from a
 project used to train or calibrate a model say nothing about how it does on the
 next project.
 
+On a vector PDF sheet, a box with no drawn stroke inside it that is largely
+covered by text is dropped as text (dimensions, room tags, letters read as
+symbols); each result reports how many as `rejected_as_text`. Scans and plain
+images are not filtered.
+
 Per-class confidence cut-offs, chosen on a calibration split, can be stored
 next to the weights as `<weights>.thresholds.json` (`{"class_name": 0.4, ...}`);
 the detector applies them to the classes they name. Each job's result records

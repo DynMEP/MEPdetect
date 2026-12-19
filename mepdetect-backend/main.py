@@ -901,15 +901,18 @@ async def _detection_job(
         start_time = datetime.now()
         results = []
         
+        sources = page_sources(file_path, len(images))
+
         for idx, image_path in enumerate(images):
-            result = await detection_engine.detect(image_path, save_annotated)
+            result = await detection_engine.detect(
+                image_path, save_annotated, source=sources[idx], dpi=dpi
+            )
             results.append(result)
             progress = 40 + int((idx + 1) / len(images) * 40)
             jobs[job_id]['progress'] = progress
         
         processing_time = (datetime.now() - start_time).total_seconds()
 
-        sources = page_sources(file_path, len(results))
 
         # Ratings and equipment names printed next to the symbols
         mine_job_tokens(results, sources, dpi)
@@ -1047,10 +1050,13 @@ async def _batch_job(
 
         for idx, file_path in enumerate(file_paths):
             images = await file_processor.process_file(file_path, dpi)
-            batch_sources.extend(page_sources(file_path, len(images)))
+            file_sources = page_sources(file_path, len(images))
+            batch_sources.extend(file_sources)
 
-            for image_path in images:
-                result = await detection_engine.detect(image_path, save_annotated)
+            for image_path, source in zip(images, file_sources):
+                result = await detection_engine.detect(
+                    image_path, save_annotated, source=source, dpi=dpi
+                )
                 all_results.append(result)
             
             progress = int((idx + 1) / len(file_paths) * 80)
