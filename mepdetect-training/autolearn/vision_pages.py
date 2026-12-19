@@ -22,6 +22,21 @@ MAX_PAGES = 100
 MAX_PATHS = 120_000
 HEADING = re.compile(r"\b(legend|legends|symbols|leyendas?|simbologia|simbolos|symbol schedule)\b")
 NON_COUNTABLE = re.compile(r"\b(schedule|details?|title block|drawing title|revision schedule)\b")
+# A title names the table: short and ending in the keyword. Notes such as "SEE SITE
+# PLANS FOR DETAILS OF POWER" or "1 IN SCHEDULE 40 PVC" mention it and must not
+# exclude the plan they sit on.
+NON_COUNTABLE_TITLE = re.compile(r"\b(schedules?|details?|title block|drawing title)$")
+NOT_A_TITLE = re.compile(r"^(see|refer|per|for|provide|install)\b")
+
+
+def _non_countable_title(text):
+    words = normalize(text)
+    return (
+        len(words.split()) <= 8
+        and bool(NON_COUNTABLE_TITLE.search(words))
+        and not NOT_A_TITLE.search(words)
+        and not HEADING.search(words)
+    )
 
 
 def normalize(text):
@@ -370,6 +385,10 @@ def caption_grid(gray, lines, scale):
     return rows
 
 
+class LegendBudgetExceeded(ValueError):
+    """Too many automatic legend rows on one page. Manual regions still apply."""
+
+
 def legend_rows(gray, lines, vectors, page):
     if len(lines) > 50_000:
         raise ValueError("Page text budget exceeded")
@@ -444,24 +463,29 @@ def legend_rows(gray, lines, vectors, page):
                 min(bounds[3], glyph[3] + pad),
             ]
             if len(rows) >= 256:
-                raise ValueError("Symbol extraction budget exceeded")
+                raise LegendBudgetExceeded("Symbol extraction budget exceeded")
             rows.append((description, glyph, discipline(title), page["method"]))
             members.extend([glyph, box])
             last_y = box[3]
         exclusions.append(union(members))
+    width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
     for title, box in lines:
         if len(exclusions) > 512:
             raise ValueError("Exclusion region budget exceeded")
-        if NON_COUNTABLE.search(normalize(title)) and not HEADING.search(normalize(title)):
-            # Use the smallest enclosing plotted frame, otherwise exclude the labeled page for review.
-            frames = [
-                p["bbox"]
-                for p in vectors
-                if inside(box, p["bbox"]) and any(item[0] == "re" for item in p["items"])
-            ]
-            exclusions.append(
-                min(frames, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])) if frames else bounds
-            )
-            if not frames:
-                break
+        if not _non_countable_title(title):
+            continue
+        # A sheet named as a schedule or details sheet is not counted at all.
+        if box[0] > bounds[0] + 0.6 * width and box[1] > bounds[1] + 0.8 * height:
+            exclusions.append(bounds)
+            break
+        # Elsewhere exclude only the table or detail frame around the title. A title
+        # with no frame cannot be bounded, so it leaves the plan countable.
+        frames = [
+            p["bbox"]
+            for p in vectors
+            if inside(box, p["bbox"])
+            and (p["bbox"][2] - p["bbox"][0]) * (p["bbox"][3] - p["bbox"][1]) < 0.4 * width * height
+        ]
+        if frames:
+            exclusions.append(min(frames, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])))
     return rows, exclusions

@@ -16,7 +16,15 @@ from .store import uid
 from .vision_dxf import cad_box
 from .vision_encoder import SymbolEncoder
 from .vision_matching import contours, descriptor, iou, match_page
-from .vision_pages import crop, discipline, inside, legend_rows, normalize, read_pages
+from .vision_pages import (
+    LegendBudgetExceeded,
+    crop,
+    discipline,
+    inside,
+    legend_rows,
+    normalize,
+    read_pages,
+)
 
 
 def _save_image(directory, key, gray):
@@ -91,6 +99,35 @@ def _symbol(directory, gray, lines, vectors, page, names, row):
         confidence=occupancy,
         raster_path=_save_image(directory, key, ref),
     )
+
+
+def _sheet_furniture(candidates, pages, band=0.12, bucket=4.0):
+    """Drop marks a title block repeats at one border position across a sheet set.
+
+    A device rarely sits at the same coordinates on most sheets, and never as part
+    of the border band where title blocks live. Typical floors repeat inside the
+    drawing area, which this leaves alone.
+    """
+    searched = [p for p in pages if p["extent"] not in p.get("exclusions", [])]
+    if len(searched) < 3:
+        return candidates, 0
+    extents = {p["page"]: p["extent"] for p in pages}
+
+    def key(row):
+        return row.get("symbol_id"), tuple(round(v / bucket) for v in row["bbox"])
+
+    def on_border(row):
+        x0, y0, x1, y1 = extents[row["page"]]
+        mx, my = band * (x1 - x0), band * (y1 - y0)
+        b = row["bbox"]
+        return b[0] < x0 + mx or b[2] > x1 - mx or b[1] < y0 + my or b[3] > y1 - my
+
+    sheets = {}
+    for row in candidates:
+        sheets.setdefault(key(row), set()).add(row["page"])
+    limit = max(3, len(searched) / 2)
+    kept = [r for r in candidates if not (len(sheets[key(r)]) >= limit and on_border(r))]
+    return kept, len(candidates) - len(kept)
 
 
 def _teacher(detector, gray, classes, check):
@@ -180,7 +217,17 @@ def analyze(
                 revision=_revision(lines),
                 raster_path=_save_image(directory, key, gray),
             )
-            rows, excluded = legend_rows(gray, lines, vectors, page)
+            try:
+                rows, excluded = legend_rows(gray, lines, vectors, page)
+            except LegendBudgetExceeded:
+                # A dense legend sheet (abbreviation tables, notes) yields too many
+                # automatic rows to trust. Keep its manual regions, skip its rows and
+                # keep its symbols out of the counts.
+                rows, excluded = [], [page["extent"]]
+                warnings.append(
+                    f"Page {number}: too many automatic legend rows. "
+                    "Mark its symbols with manual regions."
+                )
             manual = []
             for region in regions:
                 if region["page"] != number:
@@ -280,6 +327,12 @@ def analyze(
             if "cad_extent" in page:
                 page["exclusions"] = [cad_box(b, page) for b in excluded]
                 page["extent"] = page.pop("cad_extent")
+    candidates, furniture = _sheet_furniture(candidates, pages)
+    if furniture:
+        warnings.append(
+            f"Ignored {furniture} proposals that repeat at one border position on most "
+            "sheets (title block)."
+        )
     return dict(
         pages=pages,
         symbols=symbols,

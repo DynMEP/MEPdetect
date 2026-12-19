@@ -8,8 +8,8 @@
     <title>Admin Dashboard - MEPdetect</title>
     <link rel="stylesheet" href="/css/mepdetect.css?v=2">
     <link rel="stylesheet" href="/css/app.css?v=2">
-    <link rel="stylesheet" href="/css/autolearn.css?v=2">
-    <script src="/js/autolearn.js?v=2" defer></script>
+    <link rel="stylesheet" href="/css/autolearn.css?v=3">
+    <script src="/js/autolearn.js?v=3" defer></script>
     <script src="/assets/branding.js?v=2"></script>
     <script src="/js/apply-branding.js" defer></script>
 </head>
@@ -109,6 +109,7 @@
                     <p>Drag around one symbol without its label, or mark an area to exclude from counting.</p>
                     <div class="al-preview"><canvas id="al-canvas" aria-label="Drawing page for legend region selection"></canvas></div>
                     <div class="al-row">
+                        <label>Zoom<select id="al-zoom"><option value="1">Fit</option><option value="2">2x</option><option value="4">4x</option><option value="6">6x</option></select></label>
                         <label>Region<select id="al-region-type"><option value="symbol">Reference</option><option value="exclude">Exclude</option></select></label>
                         <label>Description<input id="al-description" maxlength="512"></label>
                         <button class="btn btn-primary" id="al-apply-region" disabled>Extract selected region</button><button class="btn" id="al-close-region">Close</button></div>

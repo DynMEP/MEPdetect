@@ -314,9 +314,18 @@
         drawing = d; selectedPage = page;
         canvas.width = preview.width; canvas.height = preview.height;
         ctx.drawImage(preview, 0, 0);
+        zoom();
         byId('apply-region').disabled = true; byId('region-panel').hidden = false;
         byId('region-panel').scrollIntoView({block: 'start'});
     }
+    // Legend symbols are a few pixels wide at fit-to-width. Scaling the canvas
+    // in CSS keeps point() correct: it reads the displayed box.
+    function zoom() {
+        const factor = Number(byId('zoom').value) || 1;
+        canvas.style.maxWidth = factor > 1 ? 'none' : '';
+        canvas.style.width = factor > 1 ? factor * 100 + '%' : '';
+    }
+    byId('zoom').onchange = zoom;
     function point(e) {
         const box = canvas.getBoundingClientRect(), clamp = x => Math.max(0, Math.min(1, x));
         return [clamp((e.clientX - box.left) / box.width), clamp((e.clientY - box.top) / box.height)];

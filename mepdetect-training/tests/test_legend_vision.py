@@ -187,6 +187,118 @@ def test_manual_unknown_identical_symbols_and_exclusion(tmp_path, suffix):
         analyze(path, tmp_path, regions=[dict(page=1, bbox=[-10, 0, 20, 60])], ocr=False)
 
 
+def test_dense_legend_page_keeps_manual_regions(tmp_path, monkeypatch):
+    import autolearn.vision as vision
+    from autolearn.vision_pages import LegendBudgetExceeded
+
+    def dense(*_):
+        raise LegendBudgetExceeded("Symbol extraction budget exceeded")
+
+    monkeypatch.setattr(vision, "legend_rows", dense)
+    path = tmp_path / "dense.png"
+    gray = np.full((128, 200), 255, np.uint8)
+    for x in (5, 50, 95):
+        gray[20:58, x : x + 32] = _chip()
+    Image.fromarray(gray).save(path)
+    region = dict(page=1, bbox=[5, 20, 37, 58], description="A")
+    result = analyze(path, tmp_path, ["A"], [region], ocr=False)
+    assert [s["description"] for s in result["symbols"]] == ["A"]
+    assert any("too many automatic legend rows" in w for w in result["warnings"])
+    # The legend sheet itself is not counted.
+    assert result["candidates"] == []
+
+
+def _receptacle(page, x, y, quarter=0, k=1.0):
+    """Circle exported as short segments with two strokes running to one side."""
+
+    def turn(px, py):
+        for _ in range(quarter):
+            px, py = -py, px
+        return x + px * k, y + py * k
+
+    ring = [turn(4.5 * np.cos(a), 4.5 * np.sin(a)) for a in np.linspace(0, 2 * np.pi, 13)]
+    for a, b in zip(ring, ring[1:]):
+        page.draw_line(a, b, width=0.5)
+    for dy in (-1.5, 1.5):
+        page.draw_line(turn(-4.5, dy), turn(8.7, dy), width=0.5)
+
+
+def test_vector_match_turned_and_rescaled_segmented_symbol(tmp_path):
+    path = tmp_path / "turned.pdf"
+    with fitz.open() as doc:
+        legend = doc.new_page(width=300, height=200)
+        _receptacle(legend, 60, 60)
+        plan = doc.new_page(width=300, height=200)
+        _receptacle(plan, 50, 50)
+        _receptacle(plan, 150, 60, quarter=1)
+        _receptacle(plan, 230, 140, quarter=3, k=0.87)
+        doc.save(str(path))
+    result = analyze(
+        path,
+        tmp_path,
+        ["Duplex"],
+        [dict(page=1, bbox=[54, 57, 70, 66], description="Duplex")],
+        ocr=False,
+        matching={"methods": ("pdf_vector",)},
+    )
+    hits = sorted(c["bbox"] for c in result["candidates"] if c["page"] == 2)
+    assert len(hits) == 3
+    for hit, center in zip(hits, ((52, 50), (150, 62), (230, 138))):
+        assert abs((hit[0] + hit[2]) / 2 - center[0]) < 4
+        assert abs((hit[1] + hit[3]) / 2 - center[1]) < 4
+
+
+@pytest.mark.parametrize(
+    "text, title",
+    (
+        ("LIGHTING FIXTURE SCHEDULE", True),
+        ("ELECTRICAL DETAILS", True),
+        ("PANEL SCHEDULES", True),
+        ("SEE SITE POWER PLANS FOR DETAILS OF POWER", False),
+        ('1" SCHEDULE 40 PVC OR', False),
+        ("REFER TO SCHEDULE BELOW", False),
+        ("SYMBOL SCHEDULE", False),
+    ),
+)
+def test_only_titles_exclude_schedules(text, title):
+    from autolearn.vision_pages import _non_countable_title
+
+    assert _non_countable_title(text) is title
+
+
+def test_note_mentioning_details_keeps_plan_countable(tmp_path):
+    path = tmp_path / "note.pdf"
+    with fitz.open() as doc:
+        legend = doc.new_page(width=300, height=200)
+        _mark(legend, 40, 40)
+        plan = doc.new_page(width=300, height=200)
+        _mark(plan, 120, 90)
+        plan.insert_text((20, 180), "SEE SITE POWER PLANS FOR DETAILS OF POWER")
+        doc.save(str(path))
+    result = analyze(
+        path,
+        tmp_path,
+        ["Switch"],
+        [dict(page=1, bbox=[25, 25, 55, 55], description="Switch")],
+        ocr=False,
+        matching={"methods": ("pdf_vector",)},
+    )
+    assert [c["page"] for c in result["candidates"]] == [2]
+
+
+def test_title_block_repeats_are_dropped_across_sheets():
+    from autolearn.vision import _sheet_furniture
+
+    pages = [dict(page=n, extent=[0, 0, 1000, 800], exclusions=[]) for n in (1, 2, 3, 4)]
+    corner = [[950, 760, 962, 772], "s"]
+    plan = [[400, 300, 412, 312], "s"]
+    rows = [dict(page=n, bbox=b, symbol_id=k) for n in (1, 2, 3) for b, k in (corner, plan)]
+    rows.append(dict(page=4, bbox=[100, 100, 112, 112], symbol_id="s"))
+    kept, dropped = _sheet_furniture(rows, pages)
+    assert dropped == 3
+    assert all(r["bbox"] != corner[0] for r in kept) and len(kept) == 4
+
+
 def test_dxf_nested_insert_attribute_and_world_coordinates(tmp_path):
     path = tmp_path / "sheet.dxf"
     doc = ezdxf.new("R2018")

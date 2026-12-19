@@ -146,6 +146,20 @@ def _compare(ref, observed, angles):
     return best
 
 
+def _place(ref, anchor, found, quarter, scale):
+    """Map the reference box through the anchor match: turn, scale, translate."""
+    ax, ay = (anchor[0] + anchor[2]) / 2, (anchor[1] + anchor[3]) / 2
+    fx, fy = (found[0] + found[2]) / 2, (found[1] + found[3]) / 2
+    xs, ys = [], []
+    for x, y in ((ref[0], ref[1]), (ref[2], ref[3])):
+        dx, dy = x - ax, y - ay
+        for _ in range(quarter):
+            dx, dy = dy, -dx
+        xs.append(fx + dx * scale)
+        ys.append(fy + dy * scale)
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
 class GeometryIndex:
     def __init__(self, paths):
         self.cells = defaultdict(list)
@@ -156,7 +170,8 @@ class GeometryIndex:
                 continue
             b = p["bbox"]
             self.cells[(int(b[0] // 64), int(b[1] // 64))].append(p)
-            if b[2] > b[0] and b[3] > b[1]:
+            # Straight strokes have no area yet make the steadiest anchors.
+            if b[2] > b[0] or b[3] > b[1]:
                 self.anchors[_key([p])].append(b)
             # Some exporters split an outline into two half-arcs or open paths.
             ops = _ops(p)
@@ -186,13 +201,17 @@ class GeometryIndex:
         paths = symbol.get("vector") or []
         if not paths or paths[0]["type"] == "INSERT" or symbol.get("embedded_text"):
             return
+        # Anchor on the longest stroke. Curves exported as many short segments give
+        # tiny pieces whose aspect ratio is mostly rounding noise.
         anchor = max(
-            paths, key=lambda p: (p["bbox"][2] - p["bbox"][0]) * (p["bbox"][3] - p["bbox"][1])
+            paths, key=lambda p: (p["bbox"][2] - p["bbox"][0]) + (p["bbox"][3] - p["bbox"][1])
         )
         a = anchor["bbox"]
         width, height = a[2] - a[0], a[3] - a[1]
-        if min(width, height) <= 0.01:
+        length = max(width, height)
+        if length <= 0.01:
             return
+        straight = min(width, height) <= 0.02 * length
         ref = symbol["bbox"]
         expected = geometry_signature(paths, ref)
         if expected is None:
@@ -201,20 +220,37 @@ class GeometryIndex:
         if not sum(anchor_key):
             return
         expected_key = _key(paths)
+        quarters = sorted({int(r) // 90 % 4 for r in rotations})
         for b in self.anchors.get(anchor_key, ()):
-            sx, sy = (b[2] - b[0]) / width, (b[3] - b[1]) / height
-            if not 0.4 <= sx <= 2.5 or abs(sx / sy - 1) > 0.1:
-                continue
-            box = [b[j % 2] + (ref[j] - a[j % 2]) * (sy if j % 2 else sx) for j in range(4)]
-            neighbors = self.query(box)
-            if _key(neighbors) != expected_key:
-                continue
-            observed = geometry_signature(neighbors, box)
-            if observed is None:
-                continue
-            distance, angle = _compare(expected, observed, rotations)
-            if distance <= 0.065:
-                yield box, sx, angle, 1 - 3 * distance
+            bw, bh = b[2] - b[0], b[3] - b[1]
+            for quarter in quarters:
+                # A quarter turn swaps the anchor's width and height. Place the
+                # symbol box with the same rotation _compare applies to the strokes.
+                w, h = (width, height) if quarter % 2 == 0 else (height, width)
+                if straight:
+                    # Same axis; the length alone gives the scale.
+                    long, short = (bw, bh) if w >= h else (bh, bw)
+                    sx = long / length
+                    if short > 0.05 * long + 0.05:
+                        continue
+                else:
+                    if min(bw, bh) <= 0:
+                        continue
+                    sx, sy = bw / w, bh / h
+                    if abs(sx / sy - 1) > 0.1:
+                        continue
+                if not 0.4 <= sx <= 2.5:
+                    continue
+                box = _place(ref, a, b, quarter, sx)
+                neighbors = self.query(box)
+                if _key(neighbors) != expected_key:
+                    continue
+                observed = geometry_signature(neighbors, box)
+                if observed is None:
+                    continue
+                distance, angle = _compare(expected, observed, [quarter * 90])
+                if distance <= 0.065:
+                    yield box, sx, angle, 1 - 3 * distance
 
 
 def calibrate(verified, precision_target=0.95, min_support=10):

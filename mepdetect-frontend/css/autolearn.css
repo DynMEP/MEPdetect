@@ -28,7 +28,7 @@
 .al-entry small, .al-entry figcaption { display: block; font-size: .78rem; color: #475569; overflow-wrap: anywhere; }
 #section-autolearn .al-entry label { display: flex; gap: .4rem; align-items: flex-start; }
 #al-pagination { align-items: center !important; margin-top: .7rem; }
-.al-preview { overflow: auto; }
+.al-preview { overflow: auto; max-height: 75vh; }
 #al-canvas { max-width: 100%; height: auto; touch-action: none; cursor: crosshair; border: 1px solid #cbd5e1; }
 .al-performance { display: grid; gap: .45rem; }
 .al-performance > div { display: grid; grid-template-columns: minmax(6rem, 10rem) 1fr 4rem; align-items: center; gap: .6rem; }
