@@ -317,7 +317,8 @@
     // saved regions to remove.
     let preview, start, end, drawing, selectedPage, focus, pending = [], removals = [];
     const canvas = byId('canvas'), ctx = canvas.getContext('2d');
-    const tones = {symbol: '#15803d', exclude: '#b91c1c', pending: '#1952cf', removed: '#94a3b8', focus: '#ea580c'};
+    const tones = {symbol: '#15803d', exclude: '#b91c1c', pending: '#1952cf', removed: '#94a3b8', focus: '#ea580c',
+        proposal: '#7c3aed', accepted: '#0d9488', rejected: '#94a3b8'};
     const same = (a, b) => a.page === b.page && a.bbox.every((v, i) => Math.abs(v - b.bbox[i]) < 0.01);
     const saved = () => state?.drawings.find(d => d.id === drawing?.id)?.marked_regions || [];
     const extracting = () => (state?.jobs || []).some(j => j.kind === 'extract' && ['queued', 'running'].includes(j.status));
@@ -345,6 +346,7 @@
         canvas.style.width = factor > 1 ? factor * 100 + '%' : '';
     }
     byId('zoom').onchange = () => { zoom(); if (preview) render(); };
+    byId('show-proposals').onchange = () => { if (preview) render(); };
     function toPage([x, y]) {
         const [x0, y0, x1, y1] = selectedPage.extent;
         return [x0 + x * (x1 - x0), selectedPage.coordinate_system === 'cad_world' ? y1 - y * (y1 - y0) : y0 + y * (y1 - y0)];
@@ -359,11 +361,15 @@
         ctx.drawImage(preview, 0, 0);
         // 1.5 screen pixels at any zoom: thick canvas strokes hide small symbols.
         const width = 1.5 * canvas.width / (canvas.clientWidth || canvas.width);
-        const rows = saved().map(r => [r, removals.some(k => same(k, r)) ? 'removed' : r.kind])
+        // Proposals first, so marked regions stay on top where they overlap.
+        const proposals = byId('show-proposals').checked ? state.candidates.filter(c =>
+            c.drawing_id === drawing.id && c.bbox).map(c => [c,
+            ['APPROVED', 'AUTO_ACCEPTED'].includes(c.status) ? 'accepted' : c.status === 'REJECTED' ? 'rejected' : 'proposal']) : [];
+        const rows = proposals.concat(saved().map(r => [r, removals.some(k => same(k, r)) ? 'removed' : r.kind]))
             .concat(pending.map(r => [r, 'pending']));
         for (const [r, tone] of rows) {
             if (r.page !== selectedPage.page) continue;
-            ctx.setLineDash(tone === 'removed' ? [width * 3, width * 2] : []);
+            ctx.setLineDash(['removed', 'rejected'].includes(tone) ? [width * 3, width * 2] : []);
             ctx.strokeStyle = tones[tone]; ctx.lineWidth = width;
             ctx.strokeRect(...toCanvas(r.bbox));
         }

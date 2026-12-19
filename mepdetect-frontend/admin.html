@@ -8,8 +8,8 @@
     <title>Admin Dashboard - MEPdetect</title>
     <link rel="stylesheet" href="/css/mepdetect.css?v=2">
     <link rel="stylesheet" href="/css/app.css?v=2">
-    <link rel="stylesheet" href="/css/autolearn.css?v=4">
-    <script src="/js/autolearn.js?v=6" defer></script>
+    <link rel="stylesheet" href="/css/autolearn.css?v=5">
+    <script src="/js/autolearn.js?v=7" defer></script>
     <script src="/assets/branding.js?v=2"></script>
     <script src="/js/apply-branding.js" defer></script>
 </head>
@@ -110,11 +110,12 @@
                     <div class="al-preview"><canvas id="al-canvas" aria-label="Drawing page for legend region selection"></canvas></div>
                     <div class="al-row">
                         <label>Zoom<select id="al-zoom"><option value="1">Fit</option><option value="2">2x</option><option value="4">4x</option><option value="6">6x</option></select></label>
+                        <label class="al-consent"><input type="checkbox" id="al-show-proposals" checked>Show proposals</label>
                         <label>Region<select id="al-region-type"><option value="symbol">Reference</option><option value="exclude">Exclude</option></select></label>
                         <label>Description<input id="al-description" maxlength="512" placeholder="Enter adds to the list"></label>
                         <button class="btn" id="al-add-region" type="button" disabled>Add to list</button>
                         <button class="btn btn-primary" id="al-apply-region" type="button" disabled>Extract</button><button class="btn" id="al-close-region" type="button">Close</button></div>
-                    <p class="al-key"><span data-state="symbol">Reference</span><span data-state="exclude">Exclude</span><span data-state="pending">New</span><span data-state="removed">To remove</span></p>
+                    <p class="al-key"><span data-state="symbol">Reference</span><span data-state="exclude">Exclude</span><span data-state="pending">New</span><span data-state="removed">To remove</span><span data-state="proposal">Proposal</span><span data-state="accepted">Approved proposal</span><span data-state="focus">Selected card</span></p>
                     <ol id="al-region-list" class="al-region-list"></ol>
                 </div>
                 <div class="section">
