@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from autolearn.vision_matching import descriptor, ink_coverage, match_page, poses
+from autolearn.vision_matching import _groups, descriptor, ink_coverage, match_page, poses
 
 
 def arrester(size=40):
@@ -101,3 +101,37 @@ def test_mirrored_switch_is_found():
     assert len(found) == 1
     assert found[0]["mirrored"] is True and found[0]["orientation"] == 90
     assert abs(found[0]["bbox"][0] - 70) <= 2 and abs(found[0]["bbox"][1] - 60) <= 2
+
+
+def breaker(size=40, label=True):
+    """Thin-lined box with a device number inside."""
+    image = np.full((size, size), 255, np.uint8)
+    cv2.rectangle(image, (3, 3), (size - 4, size - 4), 0, 2)
+    if label:
+        cv2.putText(image, "52", (size // 2 - 11, size // 2 + 6), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, 0, 1)
+    return image
+
+
+def test_box_drawn_between_template_scales_is_refined():
+    """A thin box 15 % larger than its legend misses the 1.0 and 1.25 templates; the
+    near miss at 1.25 is searched again at nearby scales."""
+    ref = breaker()
+    gray = np.full((200, 200), 255, np.uint8)
+    gray[60:106, 80:126] = breaker(46)  # the box grows, the device number keeps its size
+    found = match_page(gray, _page("ocr", gray), [(_symbol("breaker", ref), ref)], [], [], [],
+                       rotations=(0,))
+    assert len(found) == 1
+    assert all(abs(a - b) <= 2 for a, b in zip(found[0]["bbox"], [80, 60, 126, 106]))
+    assert found[0]["score"] >= 0.75
+
+
+def test_one_symbol_at_two_scales_is_one_proposal():
+    """Boxes of one inverter found at two template scales: IoU 0.42, one inside the other."""
+    inverter_, fuse = _symbol("inverter", inverter()), _symbol("fuse", inverter())
+    fuse["class_id"] = 1
+    large, small = [0, 0, 19, 18], [2, 3, 15, 14]
+    pair = lambda a, b: [(0.9, large, a, "template_ncc", 0, 1.0, False),
+                         (0.8, small, b, "template_ncc", 0, 0.7, False)]
+    assert len(_groups(pair(inverter_, inverter_))) == 1
+    assert len(_groups(pair(inverter_, fuse))) == 2  # a different symbol inside stays apart

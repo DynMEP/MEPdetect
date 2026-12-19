@@ -48,13 +48,21 @@ def iou(a, b):
 # without vector strokes to check (scans, raster references). Real matches on a
 # scanned single-line diagram cover 0.98-1.0; circle tags and table cells 0.65-0.77.
 MIN_INK_COVERAGE = 0.9
-# A correlation below WEAK_MATCH (circle tags with a leader line reach 0.67-0.69 and
-# cover 0.90-0.92) needs WEAK_MATCH_COVERAGE.
-WEAK_MATCH, WEAK_MATCH_COVERAGE = 0.72, 0.95
+# A correlation below WEAK_MATCH must cover all of the strokes (WEAK_MATCH_COVERAGE
+# allows for rounding). On a scanned single-line diagram every true match below 0.75
+# (unit fuses, switches, transformers at 0.67-0.72) covered 1.0; circle tags with a
+# leader line covered 0.90-0.92, a ground symbol 0.93, and a thick bus crossed by a
+# wire, read as a surge arrester, 0.957-0.986.
+WEAK_MATCH, WEAK_MATCH_COVERAGE = 0.75, 0.99
 # Extra template scales on scanned pages, where no vector index can rescale the
 # legend: unit symbols are often drawn about half the size of their legend glyph,
 # and a small legend can show its symbols at half the size used on the diagram.
 SCAN_SCALES = (0.55, 1.5, 2.0)
+# On those pages a near miss (a peak from NEAR_MISS up to the match threshold) is
+# searched again around itself at these fractions of its scale: a thin-lined box
+# drawn 20 % larger than its legend scores 0.65 at a 25 % larger template and 0.94
+# at the right one.
+NEAR_MISS, REFINE = 0.5, (0.88, 0.91, 0.94, 0.97, 1.03, 1.06, 1.09, 1.12)
 
 
 class ProposalBudget(ValueError):
@@ -169,7 +177,34 @@ def ink_coverage(reference, patch, angle):
     return float((distance[strokes] <= reach).mean())
 
 
-def templates(gray, template, rotations, scales, check=None):
+def _refine(gray, rotated, box, scale):
+    """Best match at a scale near `scale`, in a window around a near-miss box."""
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    best = None
+    for ratio in REFINE:
+        factor = scale * ratio
+        w, h = round(rotated.shape[1] * factor), round(rotated.shape[0] * factor)
+        if min(w, h) < 5 or max(w, h) > 512:
+            continue
+        margin = max(2, round(0.1 * max(w, h)))
+        x0, y0 = max(0, int(cx - w / 2) - margin), max(0, int(cy - h / 2) - margin)
+        window = gray[y0 : y0 + h + 2 * margin, x0 : x0 + w + 2 * margin]
+        if window.shape[0] < h or window.shape[1] < w:
+            continue
+        sample = cv2.resize(rotated, (w, h), interpolation=cv2.INTER_AREA)
+        if sample.std() < 3:
+            continue
+        _, score, _, (x, y) = cv2.minMaxLoc(
+            cv2.matchTemplate(window, sample, cv2.TM_CCOEFF_NORMED)
+        )
+        if score >= 0.67 and (best is None or score > best[1]):
+            best = [x0 + x, y0 + y, x0 + x + w, y0 + y + h], float(score), factor
+    return best
+
+
+def templates(gray, template, rotations, scales, check=None, refine=False):
+    """Correlation peaks of the template, each rotation and scale. With refine, near
+    misses are searched again at nearby scales (at most 64 per tile)."""
     for angle in rotations:
         rotated = np.ascontiguousarray(np.rot90(template, k=angle // 90))
         for scale in scales:
@@ -186,10 +221,8 @@ def templates(gray, template, rotations, scales, check=None):
                 for x in range(0, gray.shape[1] - w + 1, 768):
                     tile = gray[y : y + 768 + h - 1, x : x + 768 + w - 1]
                     scores = cv2.matchTemplate(tile, sample, cv2.TM_CCOEFF_NORMED)
-                    maxima = (scores >= 0.67) & (
-                        scores == cv2.dilate(scores, np.ones((5, 5), np.uint8))
-                    )
-                    ys, xs = np.where(maxima)
+                    peaks = scores == cv2.dilate(scores, np.ones((5, 5), np.uint8))
+                    ys, xs = np.where(peaks & (scores >= 0.67))
                     if len(xs) > 2048:
                         raise ProposalBudget(
                             "Template proposal budget exceeded; narrow sheet selection"
@@ -197,6 +230,14 @@ def templates(gray, template, rotations, scales, check=None):
                     for yy, xx in zip(ys, xs):
                         left, top = x + int(xx), y + int(yy)
                         yield [left, top, left + w, top + h], float(scores[yy, xx]), angle, scale
+                    if not refine:
+                        continue
+                    ys, xs = np.where(peaks & (scores >= NEAR_MISS) & (scores < 0.67))
+                    for n in np.argsort(-scores[ys, xs])[:64]:
+                        left, top = x + int(xs[n]), y + int(ys[n])
+                        found = _refine(gray, rotated, [left, top, left + w, top + h], scale)
+                        if found:
+                            yield found[0], found[1], angle, found[2]
 
 
 def _ops(path):
@@ -488,6 +529,15 @@ def status(class_id, score, margin, corroborated, thresholds):
     return "REVIEW_REQUIRED"
 
 
+def _nested(a, b):
+    """The smaller box lies inside the larger one and is not much smaller: the same
+    symbol found at two template scales, which IoU alone leaves apart."""
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    small, large = sorted((area_a, area_b))
+    return small >= 0.35 * large and intersect(a, b) >= 0.8 * small
+
+
 def _groups(detections):
     """Joint NMS across tiles, competing classes, scales and methods."""
     grid = defaultdict(set)
@@ -501,14 +551,22 @@ def _groups(detections):
             for y in range(int(box[1] // 64), int(box[3] // 64) + 1)
         ]
         nearby = set().union(*(grid[c] for c in cells))
-        group = next((i for i in sorted(nearby) if iou(groups[i][0], box) >= 0.45), None)
+        key = uid_for_class(symbol)
+        group = next(
+            (
+                i
+                for i in sorted(nearby)
+                if iou(groups[i][0], box) >= 0.45
+                or (key in groups[i][1] and _nested(groups[i][0], box))
+            ),
+            None,
+        )
         if group is None:
             group = len(groups)
             groups.append((box, {}))
             for c in cells:
                 grid[c].add(group)
         classes = groups[group][1]
-        key = uid_for_class(symbol)
         if key not in classes:
             classes[key] = dict(
                 score=score, symbol=symbol, evidence={}, angle=angle, scale=factor, scales=set(),
@@ -659,7 +717,8 @@ def _search(symbol, reference, found, add, gray, page, vectors, lines, index, ch
         # Mirror images only on sheets without strokes (scans): a vector sheet would
         # need its stroke check mirrored too, and pays the double search for nothing.
         for mirror, image, angles in poses(reference, rotations, not vectors):
-            for box, score, angle, factor in templates(gray, image, angles, factors, check):
+            for box, score, angle, factor in templates(gray, image, angles, factors, check,
+                                                       refine=not vectors):
                 add(
                     found,
                     symbol,
