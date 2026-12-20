@@ -14,7 +14,7 @@ ROUTES = {
     "GET": re.compile(rf"state|images/{IDENTIFIER}|drawings/{IDENTIFIER}/takeoff"),
     "PUT": re.compile("settings"),
     "POST": re.compile(
-        rf"drawings|drawings/{IDENTIFIER}/(?:extract|text)|review|generate|train|"
+        rf"drawings|drawings/{IDENTIFIER}/(?:extract|text)|candidates/{IDENTIFIER}/correct|review|generate|train|"
         rf"rollback|models/{IDENTIFIER}/activate|jobs/{IDENTIFIER}/(?:cancel|pause|resume)"
     ),
 }
