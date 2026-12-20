@@ -200,6 +200,88 @@ def sample(image, w, h, factor):
     return cv2.dilate(resized, np.ones((2 * thin + 1, 2 * thin + 1), np.uint8)) if thin else resized
 
 
+# A symbol drawn along an oblique wire (a fuse cutout hangs about 30 degrees off
+# vertical) escapes the quarter-turn search. On scanned sheets the oblique straight
+# strokes are hints: each reference is searched turned to their angle, only around
+# them. Strokes closer than OBLIQUE_MIN degrees to an axis are left to that search.
+OBLIQUE_MIN, OBLIQUE_STROKE, OBLIQUE_HINTS = 10, 12, 600
+
+
+def oblique_hints(gray, scale):
+    """Oblique straight strokes of a page, by angle off the nearest axis (whole
+    degrees, clockwise): {angle: [x0, y0, x1, y1] boxes in pixels}."""
+    ink_mask = (gray < 128).astype(np.uint8) * 255
+    length = round(OBLIQUE_STROKE * scale)
+    found = []
+    # In tiles: over a whole sheet the probabilistic transform missed the sides of a
+    # fuse cutout that it finds in a window around it.
+    for top in range(0, ink_mask.shape[0], 512 - 2 * length):
+        for left in range(0, ink_mask.shape[1], 512 - 2 * length):
+            tile = ink_mask[top : top + 512, left : left + 512]
+            lines = cv2.HoughLinesP(tile, 1, np.pi / 180, threshold=max(8, length),
+                                    minLineLength=length, maxLineGap=1)
+            found += [(q[0][0] + left, q[0][1] + top, q[0][2] + left, q[0][3] + top)
+                      for q in ([] if lines is None else lines)]
+    oblique_ = []
+    for f in found:
+        x0, y0, x1, y1 = (int(v) for v in f)
+        turn = math.degrees(math.atan2(y1 - y0, x1 - x0)) % 90
+        if OBLIQUE_MIN <= turn <= 90 - OBLIQUE_MIN:
+            oblique_.append((math.hypot(x1 - x0, y1 - y0), round(turn), [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]))
+    # The longest first: axis strokes are left out before the cap, not after it.
+    hints = defaultdict(list)
+    for _, turn, box in sorted(oblique_, key=lambda o: -o[0])[:OBLIQUE_HINTS]:
+        hints[turn].append(box)
+    return dict(hints)
+
+
+def turned(image, degrees):
+    """The image turned clockwise by degrees on a canvas that holds all of it."""
+    h, w = image.shape
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), -degrees, 1.0)
+    cos, sin = abs(m[0, 0]), abs(m[0, 1])
+    size = (int(math.ceil(w * cos + h * sin)), int(math.ceil(w * sin + h * cos)))
+    m[0, 2] += size[0] / 2 - w / 2
+    m[1, 2] += size[1] / 2 - h / 2
+    return cv2.warpAffine(image, m, size, flags=cv2.INTER_LINEAR, borderValue=255)
+
+
+def oblique(gray, template, rotations, scales, hints, check=None):
+    """Matches of the template turned to the angle of oblique strokes, searched around
+    those strokes only. Yields (box, score, angle, scale) like templates(); a match
+    must show every stroke of the turned template."""
+    for angle in rotations:
+        rotated = np.ascontiguousarray(np.rot90(template, k=angle // 90))
+        for scale in scales:
+            w, h = round(rotated.shape[1] * scale), round(rotated.shape[0] * scale)
+            if min(w, h) < 5 or max(w, h) > 512:
+                continue
+            resized = sample(rotated, w, h, scale)
+            if resized.std() < 3:
+                continue
+            for turn, boxes in hints.items():
+                if check:
+                    check()
+                sample_ = turned(resized, turn)
+                th, tw = sample_.shape
+                seen = []
+                for x0, y0, x1, y1 in boxes:
+                    left, top = max(0, x0 - tw), max(0, y0 - th)
+                    window = gray[top : y1 + th, left : x1 + tw]
+                    if window.shape[0] < th or window.shape[1] < tw:
+                        continue
+                    _, score, _, (x, y) = cv2.minMaxLoc(
+                        cv2.matchTemplate(window, sample_, cv2.TM_CCOEFF_NORMED)
+                    )
+                    box = [left + x, top + y, left + x + tw, top + y + th]
+                    if score < 0.67 or box in seen:
+                        continue
+                    seen.append(box)
+                    coverage = ink_coverage(sample_, gray[box[1] : box[3], box[0] : box[2]], 0)
+                    if coverage >= (MIN_INK_COVERAGE if score >= WEAK_MATCH else WEAK_MATCH_COVERAGE):
+                        yield box, float(score), (angle + turn) % 360, scale
+
+
 def _refine(gray, rotated, box, scale):
     """Best match at a scale near `scale`, in a window around a near-miss box."""
     cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
@@ -698,14 +780,19 @@ def match_page(
             raise ProposalBudget(symbol.get("description") or symbol.get("id"))
         found["rows"].append((score, list(box), symbol, method, angle, factor, mirror))
 
+    hints = oblique_hints(gray, scale) if "template_ncc" in methods and not vectors else {}
     for symbol, reference in symbols:
         if check:
             check()
         found = dict(rows=[], ink=ink(reference) if reference is not None and reference.size else 0,
                      shape=_strokes(symbol, page), reference=reference)
         try:
+            # A reference cut where the symbol is drawn has the drawing's size: the
+            # extra scanned-sheet scales are for legend glyphs. At 2.5 times, a cut
+            # potential transformer read the windings of a main transformer.
             _search(symbol, reference, found, add, gray, page, vectors, lines, index, check,
-                    methods, rotations, page_scales)
+                    methods, rotations, tuple(scales) if symbol.get("in_drawing") else page_scales,
+                    hints)
         except ProposalBudget:
             # A bare line or box matches everywhere. Skip it here, keep the rest.
             if notes is not None:
@@ -758,7 +845,7 @@ def _specific(detections, symbols, gray, scale, rotations, text, words, check=No
             continue
         strokes = sources[id(symbol)][1]
         fuller = [
-            (other, reference)
+            (other, reference, count)
             for other, reference, count in refs
             if other is not symbol
             and other.get("drawing_id") == symbol.get("drawing_id")
@@ -766,27 +853,34 @@ def _specific(detections, symbols, gray, scale, rotations, text, words, check=No
             and uid_for_class(other) != uid_for_class(symbol)
             and count >= FULLER * strokes
         ]
+        # The fullest glyph whose strokes are all there, then the best correlation: a
+        # pair of coils is a two-winding glyph's, and all of a three-winding one's.
         best = None
-        for other, reference in fuller:
+        for other, reference, count in fuller:
             if check:
                 check()
             hit = _place_fuller(gray, reference, box, factor, scale, rotations)
-            if hit and (best is None or hit[1] > best[1][1]):
-                best = (other, hit, reference)
+            if hit and (best is None or (count, hit[1]) > (best[3], best[1][1])):
+                best = (other, hit, reference, count)
         if best is None:
             continue
-        other, (where, ncc, turn, flip, size), reference = best
+        other, (where, ncc, turn, flip, size), reference, _ = best
         if not plausible(other, ink(reference), where, gray, scale, text, words):
             continue
         # The score is that of the simpler glyph's strokes, which the fuller one repeats.
         found.append((score, where, other, "template_specific", turn, size, flip, uid_for_class(symbol)))
     if not found:
         return detections
+    # A match mostly inside a fuller glyph's box, of the replaced glyph or of any glyph
+    # with fewer strokes, is part of that symbol: a pair of coils of a transformer.
+    strokes = {id(symbol): count for symbol, _, count in refs}
     kept = [
         d
         for d in detections
         if not any(
-            uid_for_class(d[2]) == f[7] and intersect(d[1], f[1]) >= 0.5 * _area(d[1]) for f in found
+            intersect(d[1], f[1]) >= 0.5 * _area(d[1])
+            and (uid_for_class(d[2]) == f[7] or strokes.get(id(d[2]), math.inf) < strokes[id(f[2])])
+            for f in found
         )
     ]
     return kept + [f[:7] for f in found]
@@ -842,7 +936,7 @@ def _strokes(symbol, page):
 
 
 def _search(symbol, reference, found, add, gray, page, vectors, lines, index, check,
-            methods, rotations, scales):
+            methods, rotations, scales, hints=None):
     scale = page["render_scale"]
     # PDF point scales cannot be transferred to drawings in arbitrary CAD or raster units.
     same_units = symbol.get("coordinate_system") == page["coordinate_system"]
@@ -864,6 +958,10 @@ def _search(symbol, reference, found, add, gray, page, vectors, lines, index, ch
                     factor * source_scale / scale,
                     mirror,
                 )
+        for mirror, image, angles in poses(reference, rotations, True) if hints else ():
+            for box, score, angle, factor in oblique(gray, image, angles, factors, hints, check):
+                add(found, symbol, [v / scale for v in box], score, "template_oblique", angle,
+                    factor * source_scale / scale, mirror)
     if page["coordinate_system"] == "pdf_points" and "pdf_vector" in methods:
         for box, factor, angle, score in index.proposals(symbol, rotations):
             add(found, symbol, box, score, "pdf_vector", angle, factor)

@@ -63,6 +63,7 @@ def _region(region, page):
 def _symbol(directory, gray, lines, vectors, page, names, row):
     description, box, trade, method, *rest = row
     text_box = rest[0] if rest else None
+    in_drawing = bool(rest[1]) if len(rest) > 1 else False
     ref = crop(gray, box, page["render_scale"])
     if min(ref.shape) < 3 or max(ref.shape) > 1024 or ref.std() < 3:
         if method == "manual":
@@ -100,6 +101,8 @@ def _symbol(directory, gray, lines, vectors, page, names, row):
         embedded_text_boxes=[b for _, b in native if inside(b, box)],
         # Where the description is written, in the same units as bbox.
         text_bbox=cad_box(text_box, page) if text_box else None,
+        # Cut from the drawing where the symbol is drawn, not from a legend.
+        in_drawing=in_drawing,
         orientation=0,
         scale=1.0,
         render_scale=page["render_scale"],
@@ -267,6 +270,7 @@ def analyze(
                         region.get("discipline") or discipline(description),
                         "manual",
                         _region(dict(bbox=text), page) if text else None,
+                        bool(region.get("counted")),
                     )
                 )
             for row in manual + rows:

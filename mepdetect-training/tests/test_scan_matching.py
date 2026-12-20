@@ -1,5 +1,7 @@
 """Picture matches on scanned sheets, where no vector strokes can confirm them."""
 
+import math
+
 import cv2
 import numpy as np
 import pytest
@@ -167,6 +169,9 @@ def test_symbol_drawn_far_larger_than_its_glyph_keeps_the_line_weight():
     assert [f["symbol_id"] for f in found] == ["two"]
     x0, y0, x1, y1 = found[0]["bbox"]
     assert abs(x0 - 40) <= 6 and abs(x1 - (40 + drawn.shape[1])) <= 8
+    # A reference cut where the symbol is drawn has the drawing's size already.
+    cut = [(dict(_symbol("two", glyph), class_id=0, page=1, in_drawing=True), glyph)]
+    assert match_page(gray, _page("ocr", gray), cut, [], [], [], rotations=(0, 180)) == []
 
 
 def test_fuller_glyph_wins_where_all_its_strokes_are_drawn():
@@ -186,6 +191,26 @@ def test_fuller_glyph_wins_where_all_its_strokes_are_drawn():
     assert "template_specific" in next(f for f in found if f["symbol_id"] == "three")["method"]
 
 
+def test_fullest_glyph_with_all_its_strokes_wins():
+    """A one-winding glyph matches a winding of a three-winding transformer best. Of
+    the fuller glyphs whose strokes are all there, the fullest names it: the
+    two-winding glyph correlates better, the three-winding one has every stroke."""
+    one, two, three = winding([]), winding([16]), winding([20, 16])
+    gray = np.full((200, 160), 255, np.uint8)
+    drawn = winding([16, 16])
+    gray[30:30 + drawn.shape[0], 40:104] = drawn
+    references = [(dict(_symbol(name, ref), class_id=n, page=1), ref)
+                  for n, (name, ref) in enumerate([("one", one), ("two", two), ("three", three)])]
+    found = match_page(gray, _page("ocr", gray), references, [], [], [], rotations=(0, 180))
+    assert [f["symbol_id"] for f in found] == ["three"]
+    # A smaller glyph found inside it (a pair of facing coils, cut on another sheet,
+    # with no fuller glyph of its own) is part of the transformer, not a symbol.
+    pair = np.ascontiguousarray(two[10:50, 16:36])
+    references.append((dict(_symbol("pair", pair), class_id=3, page=2), pair))
+    found = match_page(gray, _page("ocr", gray), references, [], [], [], rotations=(0, 180))
+    assert [f["symbol_id"] for f in found] == ["three"]
+
+
 def test_one_symbol_at_two_scales_is_one_proposal():
     """Boxes of one inverter found at two template scales: IoU 0.42, one inside the other."""
     inverter_, fuse = _symbol("inverter", inverter()), _symbol("fuse", inverter())
@@ -195,3 +220,36 @@ def test_one_symbol_at_two_scales_is_one_proposal():
                          (0.8, small, b, "template_ncc", 0, 0.7, False)]
     assert len(_groups(pair(inverter_, inverter_))) == 1
     assert len(_groups(pair(inverter_, fuse))) == 2  # a different symbol inside stays apart
+
+
+def _fuse_points(cx, cy, length, width, degrees):
+    """Corners of a fuse body and of its two end caps, turned clockwise by degrees."""
+    a = math.radians(degrees)
+    along, across = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+    at = lambda u, v: (round(cx + u * along[0] + v * across[0]), round(cy + u * along[1] + v * across[1]))
+    body = [at(-length / 2, -width / 2), at(length / 2, -width / 2), at(length / 2, width / 2), at(-length / 2, width / 2)]
+    caps = [(at(s * length / 2 - s * 6, -width / 2), at(s * length / 2 - s * 6, width / 2)) for s in (1, -1)]
+    leads = [(at(s * length / 2, 0), at(s * (length / 2 + 14), 0)) for s in (1, -1)]
+    return body, caps, leads
+
+
+def test_fuse_drawn_along_an_oblique_wire_is_found():
+    """A fuse cutout hangs 30 degrees off vertical: the legend fuse is found turned
+    to the angle of its strokes. A bare oblique line is not a fuse."""
+    legend = np.full((30, 60), 255, np.uint8)
+    body, caps, leads = _fuse_points(30, 15, 44, 18, 0)
+    cv2.polylines(legend, [np.array(body)], True, 0, 2)
+    for p, q in caps:
+        cv2.line(legend, p, q, 0, 2)
+    gray = np.full((220, 260), 255, np.uint8)
+    body, caps, leads = _fuse_points(80, 110, 44, 18, 120)  # long axis 30 degrees off vertical
+    cv2.polylines(gray, [np.array(body)], True, 0, 2)
+    for p, q in caps + leads:
+        cv2.line(gray, p, q, 0, 2)
+    cv2.line(gray, (170, 40), (230, 140), 0, 2)  # a bare oblique line
+    references = [(dict(_symbol("fuse", legend), page=1), legend)]
+    found = match_page(gray, _page("ocr", gray), references, [], [], [], rotations=(0, 90, 180, 270))
+    assert [f["symbol_id"] for f in found] == ["fuse"]
+    x0, y0, x1, y1 = found[0]["bbox"]
+    assert x0 < 80 < x1 and y0 < 110 < y1 and x1 < 160
+    assert "template_oblique" in found[0]["method"]
