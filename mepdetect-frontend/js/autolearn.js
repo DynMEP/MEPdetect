@@ -91,12 +91,52 @@
         } catch { if (epoch === generation) img.alt += ' (unavailable)'; }
     }
     const kind = () => byId('kind').value;
+    // Gallery filters: drawing, sheet, description and status. Each list offers only
+    // values found under the filters before it, and "All" (an empty value).
+    const FILTERS = ['drawing', 'page', 'name', 'status'];
+    let shownRows = [];
+    const facet = {
+        drawing: entry => entry.drawing_id || '',
+        page: entry => String(entry.page ?? ''),
+        name: entry => entry.description || state.symbols.find(s => s.id === entry.symbol_id)?.description || '',
+        status: entry => entry.status || '',
+    };
+    function filtered() {
+        const items = kind() === 'symbol' ? state.symbols : state.candidates;
+        const drawings = new Map(state.drawings.map(d => [d.id, d.name]));
+        const labels = {
+            drawing: value => drawings.get(value) || value || 'none',
+            page: value => 'Sheet ' + value,
+            name: value => value || 'Unidentified symbol',
+            status: value => value || 'none',
+        };
+        let rows = items;
+        for (const key of FILTERS) {
+            const select = byId('f-' + key), counts = new Map();
+            for (const row of rows) counts.set(facet[key](row), (counts.get(facet[key](row)) || 0) + 1);
+            const values = [...counts.keys()].sort((a, b) => key === 'page' ? Number(a) - Number(b) :
+                labels[key](a).localeCompare(labels[key](b)));
+            const current = select.value;
+            select.replaceChildren(new Option('All (' + rows.length + ')', ''),
+                ...values.map(v => new Option(labels[key](v) + ' (' + counts.get(v) + ')', '=' + v)));
+            select.value = values.includes(current.slice(1)) ? current : '';
+            if (select.value) rows = rows.filter(row => '=' + facet[key](row) === select.value);
+        }
+        return rows;
+    }
+    function selection(rows) {
+        // Only what the filters show can be selected, so a review never reaches hidden rows.
+        const shown = new Set(rows.map(row => row.id));
+        for (const id of [...selected]) if (!shown.has(id)) selected.delete(id);
+        shownRows = rows;
+    }
     function gallery() {
         delete byId('gallery').dataset.signature;
         cleanupImages();
         const host = byId('gallery');
         byId('variant').hidden = kind() !== 'candidate';
-        const items = kind() === 'symbol' ? state.symbols : state.candidates;
+        const items = filtered();
+        selection(items);
         const symbols = new Map(state.symbols.map(s => [s.id, s]));
         pageIndex = Math.max(0, Math.min(pageIndex, Math.ceil(items.length / 8) - 1));
         host.replaceChildren();
@@ -143,6 +183,7 @@
         reviewControls();
     }
     function reviewControls() {
+        byId('selection').textContent = selected.size + ' of ' + shownRows.length + ' selected';
         const form = byId('review');
         form.querySelector('[value=APPROVED]').disabled = !selected.size || !state.classes.length;
         form.querySelector('[value=REJECTED]').disabled = !selected.size;
@@ -305,6 +346,9 @@
         await mutate('drawings', data); form.reset();
     });
     byId('kind').onchange = () => { byId('review').elements.variant.checked = false; selected.clear(); pageIndex = 0; gallery(); };
+    for (const key of FILTERS) byId('f-' + key).onchange = () => { pageIndex = 0; gallery(); };
+    byId('select-shown').onclick = () => { shownRows.forEach(row => selected.add(row.id)); gallery(); };
+    byId('clear-selection').onclick = () => { selected.clear(); gallery(); };
     onSubmit('review', async (event, form) => {
         const status = event.submitter.value;
         const class_id = status === 'APPROVED' ? Number(form.elements.class_id.value) : null;
