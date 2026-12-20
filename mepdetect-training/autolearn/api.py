@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Uploa
 from fastapi.responses import FileResponse
 
 from . import worker
-from .policy import Extraction, Generation, Review, Settings, TextQuery, Training
+from .policy import Correction, Extraction, Generation, Review, Settings, TextQuery, Training
 from .registry import activate
 from .store import artifact, audit, enqueue, get, items, now, put, scope, settings, transaction, uid
 
@@ -370,6 +370,41 @@ def review(payload: Review, directory: Directory):
             audit(db, "review." + payload.status, key)
         put(db, "settings", cfg)
     return {"reviewed": len(set(payload.ids))}
+
+
+@router.post("/candidates/{key}/correct")
+def correct(key: str, payload: Correction, directory: Directory):
+    """Move or resize a proposal box and set what it shows. The crop is cut again
+    from the page, so a corrected box trains on what the person marked."""
+    from .pipeline import page_crop
+
+    with transaction(directory) as db:
+        if not settings(db)["enabled"]:
+            raise ValueError("Enable learning first")
+        row = get(db, "candidates", key)
+        if row.get("superseded"):
+            raise ValueError("Refresh outdated results")
+        put(db, "versions", dict(id=uid(), record=row, kind="candidates", timestamp=now()))
+        if payload.bbox is not None:
+            drawing = get(db, "drawings", row["drawing_id"])
+            page = next((p for p in drawing.get("pages", []) if p["page"] == row["page"]), None)
+            if page is None:
+                raise ValueError("Unknown page")
+            row.update(bbox=list(payload.bbox), **page_crop(directory, db, page, list(payload.bbox), key))
+        if payload.symbol_id is not None:
+            symbol = get(db, "symbols", payload.symbol_id)
+            if symbol.get("superseded"):
+                raise ValueError("Refresh outdated results")
+            row.update(symbol_id=symbol["id"], class_id=symbol.get("class_id"),
+                       description=symbol.get("description"))
+        elif (payload.description or "").strip():
+            row.update(symbol_id=None, class_id=None, description=payload.description.strip())
+        if row["status"] == "UNKNOWN" and row.get("class_id") is not None:
+            row["status"] = "REVIEW_REQUIRED"
+        row.update(corrected=True, updated=now(), version=row["version"] + 1)
+        put(db, "candidates", row)
+        audit(db, "candidate.corrected", key)
+    return public(row)
 
 
 @router.post("/drawings/{key}/text")

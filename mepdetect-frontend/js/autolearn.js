@@ -199,6 +199,9 @@
         const classText = byId('taxonomy').elements.classes;
         if (classText !== document.activeElement && classText.dataset.dirty !== 'true') classText.value = state.classes.join('\n');
         options(byId('review').elements.class_id, state.classes.map((name, i) => [String(i), i + ' | ' + name]));
+        const names = byId('legend-names');
+        names.replaceChildren(...[...new Set(state.symbols.map(x => x.description).filter(Boolean))].sort()
+            .map(name => { const o = node('option'); o.value = name; return o; }));
         table(byId('drawings'), ['Drawing', 'Revision', 'Pages', 'Actions', 'Extraction notes'], state.drawings.map(d => {
             const actions = node('div'); actions.className = 'al-actions';
             actions.append(addButton('Extract legends', () => mutate('drawings/' + d.id + '/extract', {regions: []})));
@@ -400,6 +403,14 @@
             ctx.strokeStyle = tones.pending; ctx.lineWidth = width;
             ctx.strokeRect(start[0] * canvas.width, start[1] * canvas.height,
                 (end[0] - start[0]) * canvas.width, (end[1] - start[1]) * canvas.height);
+            // Handles: drag a corner or side to resize, the inside to move.
+            ctx.setLineDash([]); ctx.fillStyle = tones.pending;
+            const xs = [start[0], end[0]].map(v => v * canvas.width), ys = [start[1], end[1]].map(v => v * canvas.height);
+            const size = Math.min(4 * width, Math.abs(xs[1] - xs[0]) / 4, Math.abs(ys[1] - ys[0]) / 4);
+            for (const x of [xs[0], (xs[0] + xs[1]) / 2, xs[1]]) for (const y of [ys[0], (ys[0] + ys[1]) / 2, ys[1]]) {
+                if (x === (xs[0] + xs[1]) / 2 && y === (ys[0] + ys[1]) / 2) continue;
+                ctx.fillRect(x - size / 2, y - size / 2, size, size);
+            }
         }
         ctx.setLineDash([]);
         list();
@@ -437,6 +448,8 @@
         byId('apply-region').title = running ? 'Wait for the running extraction: it would overwrite this list.' : '';
         const box = !!(start && end && start[0] !== end[0] && start[1] !== end[1]);
         byId('add-region').disabled = picking || !box || !!editing;
+        byId('delete-ref').textContent = editing?.source === 'proposal' ? 'Reject proposal' : 'Delete reference';
+        byId('pick-text').hidden = editing?.source === 'proposal';
         byId('save-edit').disabled = picking || !box;
         byId('pick-text').disabled = selectedPage?.coordinate_system !== 'pdf_points';
     }
@@ -450,10 +463,14 @@
         if (drawing?.id !== d.id || selectedPage?.page !== page.page) await region(d, page);
         else byId('region-panel').scrollIntoView({block: 'start'});
         focus = {page: page.page, bbox: entry.bbox, text_bbox: entry.text_bbox};
-        if (Number(byId('zoom').value) < 4) byId('zoom').value = '4';
+        // Zoom until the box is at least 48 screen pixels across, so it can be moved and resized.
+        const [, , bw, bh] = toCanvas(entry.bbox), across = canvas.parentElement.clientWidth / canvas.width;
+        const need = 48 / (across * Math.max(1e-6, Math.min(bw, bh)));
+        const level = [4, 6, 8, 12, 16].find(z => z >= need) || 16;
+        if (Number(byId('zoom').value) < level) byId('zoom').value = String(level);
         zoom();
-        // A legend reference opens for correction; a detection is only highlighted.
-        if (entry.description != null && !entry.symbol_id) beginEdit(entry); else render();
+        // References and proposals open for correction.
+        beginEdit(entry);
         const area = entry.text_bbox ? [Math.min(entry.bbox[0], entry.text_bbox[0]), Math.min(entry.bbox[1], entry.text_bbox[1]),
             Math.max(entry.bbox[2], entry.text_bbox[2]), Math.max(entry.bbox[3], entry.text_bbox[3])] : entry.bbox;
         const [x, y, w, h] = toCanvas(area), k = canvas.clientWidth / canvas.width, view = canvas.parentElement;
@@ -473,7 +490,25 @@
     }
     // Load a reference into the selection: its box, description and text box. Drag a new
     // box or use Pick text to correct them, then save, or delete the reference.
+    const isProposal = entry => (state?.candidates || []).includes(entry);
+    const nameOf = entry => entry.description || state.symbols.find(s => s.id === entry.symbol_id)?.description || '';
+    // A proposal is corrected at once: its box and what it shows. Nothing to extract.
+    function beginProposal(entry) {
+        editing = {source: 'proposal', id: entry.id, page: entry.page, bbox: entry.bbox, description: nameOf(entry),
+            symbol_id: entry.symbol_id};
+        [start, end] = fraction(entry.bbox);
+        picking = held = undefined; byId('pick-text').classList.remove('btn-primary');
+        byId('description').value = suggested = editing.description;
+        textBox = null;
+        focus = {page: entry.page, bbox: entry.bbox};
+        byId('editing').hidden = false;
+        byId('editing-label').textContent = 'Editing proposal "' + (editing.description || 'unidentified') + '" (' +
+            entry.status + (Number.isFinite(entry.score) ? ', score ' + entry.score.toFixed(3) : '') + ').';
+        render();
+        message('Move the box or drag its corners and sides, pick the right legend description, then Save changes. Or reject it.');
+    }
     function beginEdit(entry) {
+        if (isProposal(entry)) return beginProposal(entry);
         const region = entry.method === 'manual' ? saved().find(r => same(r, entry)) : saved().includes(entry) ? entry : null;
         editing = {source: region ? 'saved' : 'auto', page: entry.page, bbox: entry.bbox,
             description: entry.description || ''};
@@ -495,9 +530,26 @@
         byId('description').value = suggested = '';
         byId('editing').hidden = true; render();
     }
-    function saveEdit() {
+    async function saveProposal() {
+        const bbox = selectionBox(start, end), description = byId('description').value.trim();
+        const payload = {};
+        if (!same({page: editing.page, bbox}, editing)) payload.bbox = bbox;
+        if (description && description !== editing.description) {
+            // A legend description names its reference; anything else is kept as typed.
+            const names = state.symbols.filter(s => s.description === description);
+            const match = names.find(s => s.drawing_id === drawing.id && s.page === editing.page) ||
+                names.find(s => s.drawing_id === drawing.id) || names[0];
+            if (match) payload.symbol_id = match.id; else payload.description = description;
+        }
+        if (!Object.keys(payload).length) throw Error('Nothing changed: move the box or change the description.');
+        await request('candidates/' + editing.id + '/correct', 'POST', payload);
+        endEdit(); await load();
+        message('Proposal corrected. It is kept when the drawing is extracted again.');
+    }
+    async function saveEdit() {
         if (!editing) return;
         if (!start || !end || start[0] === end[0] || start[1] === end[1]) throw Error('Drag the symbol area first.');
+        if (editing.source === 'proposal') return saveProposal();
         const description = byId('description').value.trim();
         if (!description) throw Error('Enter the symbol description.');
         const row = {page: editing.page, bbox: selectionBox(start, end), description};
@@ -508,8 +560,14 @@
         endEdit();
         message('Correction added to the list. Extract to apply it.');
     }
-    function deleteEdit() {
+    async function deleteEdit() {
         if (!editing) return;
+        if (editing.source === 'proposal') {
+            await request('review', 'POST', {kind: 'candidate', ids: [editing.id], status: 'REJECTED', class_id: null});
+            endEdit(); await load();
+            message('Proposal rejected. It stays rejected when the drawing is extracted again.');
+            return;
+        }
         if (editing.source === 'saved') {
             if (!removals.some(k => same(k, editing))) removals = [...removals, {page: editing.page, bbox: editing.bbox}];
         } else {
@@ -522,7 +580,9 @@
     // A click without a drag selects the reference under the pointer, the smallest first.
     function pick(at) {
         const [px, py] = toPage(at), tolerance = 3 * (selectedPage.extent[2] - selectedPage.extent[0]) / canvas.clientWidth;
-        const hits = saved().filter(r => r.kind === 'symbol' && r.page === selectedPage.page).concat(references())
+        const proposals = byId('show-proposals').checked ? state.candidates.filter(c =>
+            c.drawing_id === drawing.id && c.page === selectedPage.page && c.bbox) : [];
+        const hits = saved().filter(r => r.kind === 'symbol' && r.page === selectedPage.page).concat(references(), proposals)
             .filter(r => px >= Math.min(r.bbox[0], r.bbox[2]) - tolerance && px <= Math.max(r.bbox[0], r.bbox[2]) + tolerance &&
                 py >= Math.min(r.bbox[1], r.bbox[3]) - tolerance && py <= Math.max(r.bbox[1], r.bbox[3]) + tolerance);
         const area = r => Math.abs((r.bbox[2] - r.bbox[0]) * (r.bbox[3] - r.bbox[1]));
@@ -532,15 +592,61 @@
         const box = canvas.getBoundingClientRect(), clamp = x => Math.max(0, Math.min(1, x));
         return [clamp((e.clientX - box.left) / box.width), clamp((e.clientY - box.top) / box.height)];
     }
+    // Dragging on the selection moves it; on a corner or side, resizes it. Elsewhere a
+    // drag draws a new box and a click selects the box under the pointer.
+    let drag;
+    function grip(at) {
+        if (picking || !start || !end) return null;
+        const x0 = Math.min(start[0], end[0]), x1 = Math.max(start[0], end[0]);
+        const y0 = Math.min(start[1], end[1]), y1 = Math.max(start[1], end[1]);
+        // Grip within 7 screen pixels of a side, less on a small box so its inside still moves it.
+        const tx = Math.min(7, 0.25 * (x1 - x0) * canvas.clientWidth) / canvas.clientWidth;
+        const ty = Math.min(7, 0.25 * (y1 - y0) * canvas.clientHeight) / canvas.clientHeight;
+        if (at[0] < x0 - tx || at[0] > x1 + tx || at[1] < y0 - ty || at[1] > y1 + ty) return null;
+        const edges = {l: Math.abs(at[0] - x0) <= tx, r: Math.abs(at[0] - x1) <= tx,
+            t: Math.abs(at[1] - y0) <= ty, b: Math.abs(at[1] - y1) <= ty};
+        return {mode: Object.values(edges).some(Boolean) ? 'resize' : 'move', edges, box: [x0, y0, x1, y1]};
+    }
+    const cursors = g => !g ? 'crosshair' : g.mode === 'move' ? 'move' :
+        (g.edges.l || g.edges.r) && (g.edges.t || g.edges.b) ? ((g.edges.l === g.edges.t) ? 'nwse-resize' : 'nesw-resize') :
+        g.edges.l || g.edges.r ? 'ew-resize' : 'ns-resize';
     canvas.onpointerdown = e => {
         canvas.setPointerCapture(e.pointerId);
+        const at = point(e), held_ = grip(at);
+        if (held_) { drag = {...held_, from: at, moved: false}; return; }
+        drag = {mode: 'new', from: at};
         if (picking && !held) held = [start, end];
-        start = end = point(e); render();
+        start = end = at; render();
     };
-    canvas.onpointermove = e => { if (canvas.hasPointerCapture(e.pointerId)) { end = point(e); render(); } };
+    canvas.onpointermove = e => {
+        const at = point(e);
+        if (!canvas.hasPointerCapture(e.pointerId)) { canvas.style.cursor = cursors(grip(at)); return; }
+        if (!drag || drag.mode === 'new') { end = at; render(); return; }
+        const dx = at[0] - drag.from[0], dy = at[1] - drag.from[1], clamp = v => Math.max(0, Math.min(1, v));
+        let [x0, y0, x1, y1] = drag.box;
+        if (drag.mode === 'move') {
+            const mx = Math.max(-x0, Math.min(1 - x1, dx)), my = Math.max(-y0, Math.min(1 - y1, dy));
+            x0 += mx; x1 += mx; y0 += my; y1 += my;
+        } else {
+            if (drag.edges.l) x0 = clamp(x0 + dx); if (drag.edges.r) x1 = clamp(x1 + dx);
+            if (drag.edges.t) y0 = clamp(y0 + dy); if (drag.edges.b) y1 = clamp(y1 + dy);
+        }
+        drag.moved = drag.moved || Math.abs(dx) * canvas.clientWidth > 2 || Math.abs(dy) * canvas.clientHeight > 2;
+        start = [Math.min(x0, x1), Math.min(y0, y1)]; end = [Math.max(x0, x1), Math.max(y0, y1)];
+        render();
+    };
     canvas.onpointerup = e => {
         if (!canvas.hasPointerCapture(e.pointerId)) return;
-        end = point(e); canvas.releasePointerCapture(e.pointerId);
+        canvas.releasePointerCapture(e.pointerId);
+        const mode = drag?.mode, moved = drag?.moved, at = point(e);
+        drag = undefined;
+        if (mode === 'move' || mode === 'resize') {
+            if (moved) { render(); message('Box adjusted. Save changes or add it to the list.'); return; }
+            const hit = pick(at);  // a click inside the selection: maybe a smaller box under it
+            if (hit && !(editing && same(hit, editing))) { focus = {page: hit.page, bbox: hit.bbox}; beginEdit(hit); }
+            return;
+        }
+        end = at;
         if (start[0] === end[0] || start[1] === end[1]) {
             const hit = !picking && pick(end);
             if (picking) [start, end] = held || [undefined, undefined];

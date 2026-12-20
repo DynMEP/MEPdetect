@@ -50,6 +50,72 @@ def merge_regions(saved, new, remove=()):
     return kept
 
 
+def page_crop(directory, db, page, bbox, key):
+    """Cut a box (page units) from a published page raster into a new image record.
+    Returns the candidate's raster_path and raster_sha256."""
+    import numpy as np
+    from PIL import Image
+
+    from .vision_pages import crop
+
+    x0, y0, x1, y1 = page["extent"]
+    if not (x0 <= bbox[0] < bbox[2] <= x1 and y0 <= bbox[1] < bbox[3] <= y1):
+        raise ValueError("Box outside page")
+    path = artifact(directory, page["raster_path"])
+    if sha256(path) != page["raster_sha256"]:
+        raise ValueError("Page image changed")
+    with Image.open(path) as image:
+        gray = np.array(image.convert("L"))
+    scale = page["render_scale"]
+    # Page units to the raster's own units: CAD sheets count Y upwards.
+    width, height = gray.shape[1] / scale, gray.shape[0] / scale
+    left = (bbox[0] - x0) / (x1 - x0) * width
+    right = (bbox[2] - x0) / (x1 - x0) * width
+    if page["coordinate_system"] == "cad_world":
+        top, bottom = (y1 - bbox[3]) / (y1 - y0) * height, (y1 - bbox[1]) / (y1 - y0) * height
+    else:
+        top, bottom = (bbox[1] - y0) / (y1 - y0) * height, (bbox[3] - y0) / (y1 - y0) * height
+    patch = crop(gray, [left, top, right, bottom], scale)
+    if min(patch.shape) < 3:
+        raise ValueError("Box too small")
+    folder = directory / "corrections"
+    folder.mkdir(exist_ok=True)
+    target = folder / (uid() + ".png")
+    with target.open("xb") as handle:
+        Image.fromarray(patch).save(handle, format="PNG")
+    relative = target.relative_to(directory).as_posix()
+    put(db, "images", {"id": key, "path": relative})
+    return dict(raster_path=relative, raster_sha256=sha256(target))
+
+
+def _carry_reviewed(db, drawing, result):
+    """Proposals a person reviewed or corrected survive a new extraction; new
+    detections at their place are dropped, so a rejected box stays rejected and a
+    corrected one is not proposed again. Their legend reference is matched again by
+    page and description, since references get new ids each extraction."""
+    from .vision_matching import iou
+
+    kept = [
+        c
+        for c in items(db, "candidates")
+        if c["drawing_id"] == drawing["id"]
+        and not c.get("superseded")
+        and (c.get("reviewed") or c.get("corrected"))
+    ]
+    result["candidates"] = [
+        c
+        for c in result["candidates"]
+        if not any(k["page"] == c["page"] and iou(k["bbox"], c["bbox"]) >= 0.45 for k in kept)
+    ]
+    names = {(s["page"], s.get("description")): s["id"] for s in result["symbols"]}
+    for row in kept:
+        old = get(db, "symbols", row["symbol_id"]) if row.get("symbol_id") else None
+        if old and old.get("drawing_id") == drawing["id"]:
+            row["description"] = row.get("description") or old.get("description")
+            row["symbol_id"] = names.get((old["page"], old.get("description")))
+    return {row["id"]: row for row in kept}
+
+
 def extract(directory, args, check):
     from .vision import analyze
 
@@ -101,11 +167,15 @@ def extract(directory, args, check):
                 updated=now(),
             )
             put(db, "drawings", drawing)
+            reviewed = _carry_reviewed(db, drawing, result)
             for kind in ("symbols", "candidates"):
                 for previous in items(db, kind):
                     if previous["drawing_id"] == drawing["id"] and not previous.get("superseded"):
                         # Retain reviewed templates across re-extractions. Never double-count old detections.
                         if kind == "symbols" and previous["status"] == "APPROVED":
+                            continue
+                        if kind == "candidates" and previous["id"] in reviewed:
+                            put(db, kind, reviewed[previous["id"]])
                             continue
                         put(db, kind, dict(previous, superseded=True))
                 for item in result[kind]:

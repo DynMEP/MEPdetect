@@ -149,6 +149,25 @@ class Extraction(Payload):
     remove: list[RegionKey] = Field(default_factory=list, max_length=128)
 
 
+class Correction(Payload):
+    """A person's correction of one proposal: its box, and the legend reference it
+    shows (symbol_id) or a description when no reference fits."""
+
+    bbox: tuple[float, float, float, float] | None = None
+    symbol_id: str | None = Field(None, max_length=64)
+    description: str | None = Field(None, max_length=512)
+
+    @model_validator(mode="after")
+    def valid(self):
+        if self.bbox is None and self.symbol_id is None and not (self.description or "").strip():
+            raise ValueError("Nothing to correct")
+        if self.symbol_id is not None and (self.description or "").strip():
+            raise ValueError("Choose a legend reference or type a description, not both")
+        if self.bbox is not None and (self.bbox[0] >= self.bbox[2] or self.bbox[1] >= self.bbox[3]):
+            raise ValueError("Select a nonempty box")
+        return self
+
+
 class Review(Payload):
     kind: Literal["symbol", "candidate"]
     ids: list[str] = Field(min_length=1, max_length=500)

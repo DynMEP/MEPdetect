@@ -212,3 +212,36 @@ def test_bounded_experiments(monkeypatch):
     monkeypatch.setenv("AUTOLEARN_MAX_SECONDS", "300")
     with pytest.raises(ValueError):
         list(experiments(p))
+
+
+def test_corrected_and_rejected_proposals_survive_extraction(project):
+    client, folder = project
+    row = upload(client)
+    assert run_once(folder)
+    state = client.get(BASE + "state").json()
+    first, second = state["candidates"][:2]
+    before = client.get(BASE + "images/" + first["id"]).content
+    x0, y0, x1, y1 = first["bbox"]
+    moved = [x0 - 2, y0 - 2, x1 + 6, y1 + 6]
+    other = next(s for s in state["symbols"] if s["id"] != first["symbol_id"])
+    fixed = client.post(BASE + "candidates/" + first["id"] + "/correct",
+                        json=dict(bbox=moved, symbol_id=other["id"]))
+    assert fixed.is_success, fixed.text
+    assert fixed.json()["bbox"] == moved and fixed.json()["class_id"] == other["class_id"]
+    assert client.get(BASE + "images/" + first["id"]).content != before  # cut again
+    assert client.post(BASE + "candidates/" + first["id"] + "/correct", json={}).status_code == 422
+    assert client.post(BASE + "candidates/" + first["id"] + "/correct",
+                       json=dict(bbox=[0, 0, 1e6, 1e6])).status_code == 422
+    rejected = client.post(BASE + "review", json=dict(kind="candidate", ids=[second["id"]], status="REJECTED"))
+    assert rejected.is_success, rejected.text
+    count = len(state["candidates"])
+
+    assert client.post(BASE + "drawings/" + row["id"] + "/extract", json={"regions": []}).is_success
+    assert run_once(folder)
+    again = client.get(BASE + "state").json()
+    kept = {c["id"]: c for c in again["candidates"]}
+    assert kept[first["id"]]["bbox"] == moved and kept[first["id"]]["corrected"]
+    assert kept[first["id"]]["description"] == other["description"]
+    assert kept[first["id"]]["symbol_id"] in {s["id"] for s in again["symbols"]}
+    assert kept[second["id"]]["status"] == "REJECTED"
+    assert len(again["candidates"]) == count  # nothing proposed again at those places
