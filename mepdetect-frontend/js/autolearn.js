@@ -77,6 +77,35 @@
         const current = select.value;
         select.replaceChildren(...items.map(([key, label]) => new Option(label, key)));
         if (Array.from(select.options).some(o => o.value === current)) select.value = current;
+        refine(select);
+    }
+    // A search box over a long list: typing hides the options without every typed word
+    // and picks the first one left. "All" (an empty value) is never hidden.
+    const searches = new Map();
+    function refine(select) {
+        const words = (searches.get(select)?.value || '').toLowerCase().split(/\s+/).filter(Boolean);
+        for (const option of select.options) {
+            const text = option.text.toLowerCase();
+            option.hidden = option.value !== '' && !words.every(word => text.includes(word));
+        }
+        return words.length > 0;
+    }
+    function searchable(select) {
+        const box = node('input');
+        box.type = 'search'; box.placeholder = 'Type to search'; box.autocomplete = 'off';
+        box.setAttribute('aria-label', 'Search ' + (select.getAttribute('aria-label') || select.closest('label')?.firstChild?.textContent || 'list'));
+        searches.set(select, box);
+        select.before(box);
+        const choose = () => {
+            if (!refine(select)) return;
+            const first = [...select.options].find(o => !o.hidden && o.value !== '');
+            if (first && first.value !== select.value) {
+                select.value = first.value;
+                select.dispatchEvent(new Event('change'));
+            }
+        };
+        box.oninput = choose;
+        box.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); choose(); } };
     }
     function cleanupImages() {
         generation++;
@@ -120,6 +149,7 @@
             select.replaceChildren(new Option('All (' + rows.length + ')', ''),
                 ...values.map(v => new Option(labels[key](v) + ' (' + counts.get(v) + ')', '=' + v)));
             select.value = values.includes(current.slice(1)) ? current : '';
+            refine(select);
             if (select.value) rows = rows.filter(row => '=' + facet[key](row) === select.value);
         }
         return rows;
@@ -347,6 +377,8 @@
     });
     byId('kind').onchange = () => { byId('review').elements.variant.checked = false; selected.clear(); pageIndex = 0; gallery(); };
     for (const key of FILTERS) byId('f-' + key).onchange = () => { pageIndex = 0; gallery(); };
+    searchable(byId('f-name'));
+    searchable(byId('review').elements.class_id);
     byId('select-shown').onclick = () => { shownRows.forEach(row => selected.add(row.id)); gallery(); };
     byId('clear-selection').onclick = () => { selected.clear(); gallery(); };
     onSubmit('review', async (event, form) => {
