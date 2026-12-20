@@ -695,8 +695,116 @@ def match_page(
         if len(detections) + len(found["rows"]) > 30000:
             raise ValueError("Page exceeds proposal budget")
         detections.extend(found["rows"])
+    if "template_ncc" in methods and not vectors:
+        detections = _specific(detections, symbols, gray, scale, rotations, text, words, check)
     return _resolve(detections, gray, page, symbols, excluded, vectors, lines, teacher,
                     encoder, thresholds, check, methods, use_embedding)
+
+
+# A legend glyph that repeats another's strokes and adds its own (a three-winding
+# transformer over a two-winding one) can score below the simpler glyph where the
+# fuller symbol is drawn: its extra winding sits a little off the legend spacing
+# (0.55-0.62 against 0.94 on a scanned single-line diagram). Where every stroke of
+# the fuller glyph is present around a match of the simpler one, the match is the
+# fuller symbol. The glyphs must come from one legend (one drawing scale), and the
+# fuller one must have at least FULLER times the strokes.
+SPECIFIC_MIN, FULLER = 0.5, 1.2
+
+
+def _stroke_pixels(reference):
+    level = (255 + ink(reference)) / 2
+    return int((reference < level).sum())
+
+
+def _specific(detections, symbols, gray, scale, rotations, text, words, check=None):
+    """Replace raster matches of a simpler legend glyph by a fuller glyph of the same
+    legend whose strokes are all there. Scanned sheets only: vector sheets compare
+    strokes directly."""
+    refs = [
+        (symbol, reference, _stroke_pixels(reference))
+        for symbol, reference in symbols
+        if reference is not None and reference.size and symbol.get("page") is not None
+    ]
+    sources = {id(symbol): (reference, strokes) for symbol, reference, strokes in refs}
+    found = []
+    for score, box, symbol, method, angle, factor, mirror in sorted(detections, key=lambda d: -d[0]):
+        if method != "template_ncc" or id(symbol) not in sources:
+            continue
+        if any(intersect(box, f[1]) >= 0.5 * _area(box) for f in found):
+            continue
+        strokes = sources[id(symbol)][1]
+        fuller = [
+            (other, reference)
+            for other, reference, count in refs
+            if other is not symbol
+            and other.get("drawing_id") == symbol.get("drawing_id")
+            and other["page"] == symbol["page"]
+            and uid_for_class(other) != uid_for_class(symbol)
+            and count >= FULLER * strokes
+        ]
+        best = None
+        for other, reference in fuller:
+            if check:
+                check()
+            hit = _place_fuller(gray, reference, box, factor, scale, rotations)
+            if hit and (best is None or hit[1] > best[1][1]):
+                best = (other, hit, reference)
+        if best is None:
+            continue
+        other, (where, ncc, turn, flip, size), reference = best
+        if not plausible(other, ink(reference), where, gray, scale, text, words):
+            continue
+        # The score is that of the simpler glyph's strokes, which the fuller one repeats.
+        found.append((score, where, other, "template_specific", turn, size, flip, uid_for_class(symbol)))
+    if not found:
+        return detections
+    kept = [
+        d
+        for d in detections
+        if not any(
+            uid_for_class(d[2]) == f[7] and intersect(d[1], f[1]) >= 0.5 * _area(d[1]) for f in found
+        )
+    ]
+    return kept + [f[:7] for f in found]
+
+
+def _area(box):
+    return max(1e-9, (box[2] - box[0]) * (box[3] - box[1]))
+
+
+def _place_fuller(gray, reference, box, factor, scale, rotations):
+    """Best placement of a fuller glyph around a match box (page units): its
+    correlation, at least SPECIFIC_MIN, with all of its strokes present and the match
+    mostly inside it. Returns (box, score, angle, mirror, factor) or None."""
+    best = None
+    x0, y0, x1, y1 = (v * scale for v in box)
+    for flip, image, angles in poses(reference, rotations, True):
+        for angle in angles:
+            turned = np.ascontiguousarray(np.rot90(image, k=angle // 90))
+            for ratio in (0.94, 1.0, 1.06):
+                size = factor * ratio
+                w, h = round(turned.shape[1] * size), round(turned.shape[0] * size)
+                if min(w, h) < 5 or max(w, h) > 512:
+                    continue
+                left, top = max(0, int(x0) - w), max(0, int(y0) - h)
+                window = gray[top : int(y1) + h, left : int(x1) + w]
+                if window.shape[0] < h or window.shape[1] < w:
+                    continue
+                sample = cv2.resize(turned, (w, h), interpolation=cv2.INTER_AREA)
+                if sample.std() < 3:
+                    continue
+                _, score, _, (x, y) = cv2.minMaxLoc(
+                    cv2.matchTemplate(window, sample, cv2.TM_CCOEFF_NORMED)
+                )
+                where = [(left + x) / scale, (top + y) / scale, (left + x + w) / scale, (top + y + h) / scale]
+                if score < SPECIFIC_MIN or (best and score <= best[1]):
+                    continue
+                if intersect(where, box) < 0.6 * _area(box):
+                    continue
+                coverage = ink_coverage(image, crop(gray, where, scale), angle)
+                if coverage >= WEAK_MATCH_COVERAGE:
+                    best = (where, float(score), angle, flip, size)
+    return best
 
 
 def _strokes(symbol, page):

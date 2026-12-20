@@ -139,6 +139,37 @@ def test_near_miss_below_half_a_match_is_refined():
     assert score >= 0.75
 
 
+def winding(gaps, width=64, lead=10):
+    """Transformer windings: rows of half circles, leads at the top and bottom."""
+    height = 2 * lead + sum(gaps) + 20
+    image = np.full((height, width), 255, np.uint8)
+    rows = [lead + 8 + sum(gaps[:i]) for i in range(len(gaps) + 1)]
+    for i, y in enumerate(rows):
+        for k in range(4):
+            cv2.ellipse(image, (11 + 14 * k, y), (7, 7), 0, 0 if i < len(rows) - 1 else 180,
+                        180 if i < len(rows) - 1 else 360, 0, 2)
+    cv2.line(image, (width // 2, 0), (width // 2, rows[0]), 0, 2)
+    cv2.line(image, (width // 2, rows[-1]), (width // 2, height - 1), 0, 2)
+    return image
+
+
+def test_fuller_glyph_wins_where_all_its_strokes_are_drawn():
+    """A three-winding transformer drawn with tighter spacing than its legend glyph:
+    the two-winding glyph correlates better, but every stroke of the three-winding one
+    is there. A real two-winding transformer stays two-winding."""
+    three, two = winding([20, 16]), winding([16])
+    gray = np.full((200, 260), 255, np.uint8)
+    drawn = winding([16, 16])
+    gray[30:30 + drawn.shape[0], 40:104] = drawn
+    gray[60:60 + two.shape[0], 170:234] = two
+    references = [(dict(_symbol("three", three), class_id=0, page=1), three),
+                  (dict(_symbol("two", two), class_id=1, page=1), two)]
+    found = match_page(gray, _page("ocr", gray), references, [], [], [], rotations=(0, 180))
+    named = sorted((f["symbol_id"], round(f["bbox"][0])) for f in found)
+    assert named == [("three", 40), ("two", 170)]
+    assert "template_specific" in next(f for f in found if f["symbol_id"] == "three")["method"]
+
+
 def test_one_symbol_at_two_scales_is_one_proposal():
     """Boxes of one inverter found at two template scales: IoU 0.42, one inside the other."""
     inverter_, fuse = _symbol("inverter", inverter()), _symbol("fuse", inverter())
