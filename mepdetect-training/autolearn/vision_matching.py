@@ -57,7 +57,8 @@ WEAK_MATCH, WEAK_MATCH_COVERAGE = 0.75, 0.99
 # Extra template scales on scanned pages, where no vector index can rescale the
 # legend: unit symbols are often drawn about half the size of their legend glyph,
 # and a small legend can show its symbols at half the size used on the diagram.
-SCAN_SCALES = (0.55, 1.5, 2.0)
+# A main transformer can be drawn at 2.5 times its legend glyph.
+SCAN_SCALES = (0.55, 1.5, 2.0, 2.5)
 # On those pages a near miss (a peak from NEAR_MISS up to the match threshold) is
 # searched again around itself at these fractions of its scale: a thin-lined box
 # drawn 20 % larger than its legend scores 0.65 at a 25 % larger template and 0.94
@@ -178,6 +179,27 @@ def ink_coverage(reference, patch, angle):
     return float((distance[strokes] <= reach).mean())
 
 
+def stroke_width(image):
+    """Mean stroke width of a glyph in pixels: twice its ink area over its outline."""
+    ink = (image < 128).astype(np.uint8)
+    outline = int((ink - cv2.erode(ink, np.ones((3, 3), np.uint8))).sum())
+    return 2.0 * int(ink.sum()) / outline if outline else 1.0
+
+
+def sample(image, w, h, factor):
+    """The template resized to w x h. A drawing keeps one line weight whatever the
+    size of its symbols, so an enlarged template has its strokes thinned back toward
+    the legend's width: a transformer drawn 2.5 times its glyph scored 0.71 with the
+    strokes enlarged and 0.84 with them thinned."""
+    resized = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
+    thin = int((factor - 1) * stroke_width(image) / 2)
+    if thin < 1:
+        return resized
+    # Ink is dark: a grey dilation thins it. Keep strokes at least two pixels wide.
+    thin = min(thin, max(0, int((factor * stroke_width(image) - 2) / 2)))
+    return cv2.dilate(resized, np.ones((2 * thin + 1, 2 * thin + 1), np.uint8)) if thin else resized
+
+
 def _refine(gray, rotated, box, scale):
     """Best match at a scale near `scale`, in a window around a near-miss box."""
     cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
@@ -192,11 +214,11 @@ def _refine(gray, rotated, box, scale):
         window = gray[y0 : y0 + h + 2 * margin, x0 : x0 + w + 2 * margin]
         if window.shape[0] < h or window.shape[1] < w:
             continue
-        sample = cv2.resize(rotated, (w, h), interpolation=cv2.INTER_AREA)
-        if sample.std() < 3:
+        resized = sample(rotated, w, h, factor)
+        if resized.std() < 3:
             continue
         _, score, _, (x, y) = cv2.minMaxLoc(
-            cv2.matchTemplate(window, sample, cv2.TM_CCOEFF_NORMED)
+            cv2.matchTemplate(window, resized, cv2.TM_CCOEFF_NORMED)
         )
         if score >= 0.67 and (best is None or score > best[1]):
             best = [x0 + x, y0 + y, x0 + x + w, y0 + y + h], float(score), factor
@@ -214,14 +236,14 @@ def templates(gray, template, rotations, scales, check=None, refine=False):
             w, h = round(rotated.shape[1] * scale), round(rotated.shape[0] * scale)
             if min(w, h) < 5 or max(w, h) > 512 or w > gray.shape[1] or h > gray.shape[0]:
                 continue
-            sample = cv2.resize(rotated, (w, h), interpolation=cv2.INTER_AREA)
-            if sample.std() < 3:
+            resized = sample(rotated, w, h, scale)
+            if resized.std() < 3:
                 continue
             # Overlap tiles by w-1 / h-1 to retain occurrences crossing their boundary.
             for y in range(0, gray.shape[0] - h + 1, 768):
                 for x in range(0, gray.shape[1] - w + 1, 768):
                     tile = gray[y : y + 768 + h - 1, x : x + 768 + w - 1]
-                    scores = cv2.matchTemplate(tile, sample, cv2.TM_CCOEFF_NORMED)
+                    scores = cv2.matchTemplate(tile, resized, cv2.TM_CCOEFF_NORMED)
                     peaks = scores == cv2.dilate(scores, np.ones((5, 5), np.uint8))
                     ys, xs = np.where(peaks & (scores >= 0.67))
                     if len(xs) > 2048:
@@ -704,11 +726,13 @@ def match_page(
 # A legend glyph that repeats another's strokes and adds its own (a three-winding
 # transformer over a two-winding one) can score below the simpler glyph where the
 # fuller symbol is drawn: its extra winding sits a little off the legend spacing
-# (0.55-0.62 against 0.94 on a scanned single-line diagram). Where every stroke of
-# the fuller glyph is present around a match of the simpler one, the match is the
-# fuller symbol. The glyphs must come from one legend (one drawing scale), and the
-# fuller one must have at least FULLER times the strokes.
-SPECIFIC_MIN, FULLER = 0.5, 1.2
+# (0.55-0.62 against 0.94 on a scanned single-line diagram; 0.48 where the
+# transformer is drawn 2.5 times its glyph). Where every stroke of the fuller glyph
+# is present around a match of the simpler one, the match is the fuller symbol: the
+# coverage test, not the correlation, keeps a real two-winding transformer apart.
+# The glyphs must come from one legend (one drawing scale), and the fuller one must
+# have at least FULLER times the strokes.
+SPECIFIC_MIN, FULLER = 0.45, 1.2
 
 
 def _stroke_pixels(reference):
@@ -781,7 +805,9 @@ def _place_fuller(gray, reference, box, factor, scale, rotations):
     for flip, image, angles in poses(reference, rotations, True):
         for angle in angles:
             turned = np.ascontiguousarray(np.rot90(image, k=angle // 90))
-            for ratio in (0.94, 1.0, 1.06):
+            # Steps of 3 %: drawn 2.5 times its glyph, a transformer peaked between
+            # two 6 % steps, where the steps either side missed a stroke or scored low.
+            for ratio in (0.91, 0.94, 0.97, 1.0, 1.03, 1.06, 1.09):
                 size = factor * ratio
                 w, h = round(turned.shape[1] * size), round(turned.shape[0] * size)
                 if min(w, h) < 5 or max(w, h) > 512:
@@ -790,11 +816,11 @@ def _place_fuller(gray, reference, box, factor, scale, rotations):
                 window = gray[top : int(y1) + h, left : int(x1) + w]
                 if window.shape[0] < h or window.shape[1] < w:
                     continue
-                sample = cv2.resize(turned, (w, h), interpolation=cv2.INTER_AREA)
-                if sample.std() < 3:
+                resized = sample(turned, w, h, size)
+                if resized.std() < 3:
                     continue
                 _, score, _, (x, y) = cv2.minMaxLoc(
-                    cv2.matchTemplate(window, sample, cv2.TM_CCOEFF_NORMED)
+                    cv2.matchTemplate(window, resized, cv2.TM_CCOEFF_NORMED)
                 )
                 where = [(left + x) / scale, (top + y) / scale, (left + x + w) / scale, (top + y + h) / scale]
                 if score < SPECIFIC_MIN or (best and score <= best[1]):

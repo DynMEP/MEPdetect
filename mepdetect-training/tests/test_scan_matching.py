@@ -139,18 +139,34 @@ def test_near_miss_below_half_a_match_is_refined():
     assert score >= 0.75
 
 
-def winding(gaps, width=64, lead=10):
-    """Transformer windings: rows of half circles, leads at the top and bottom."""
-    height = 2 * lead + sum(gaps) + 20
+def winding(gaps, width=64, lead=10, size=1.0):
+    """Transformer windings: rows of half circles, leads at the top and bottom. Size
+    enlarges the drawing; its strokes stay two pixels wide."""
+    at = lambda v: round(v * size)
+    height, width = at(2 * lead + sum(gaps) + 20), at(width)
     image = np.full((height, width), 255, np.uint8)
-    rows = [lead + 8 + sum(gaps[:i]) for i in range(len(gaps) + 1)]
+    rows = [at(lead + 8 + sum(gaps[:i])) for i in range(len(gaps) + 1)]
     for i, y in enumerate(rows):
         for k in range(4):
-            cv2.ellipse(image, (11 + 14 * k, y), (7, 7), 0, 0 if i < len(rows) - 1 else 180,
+            cv2.ellipse(image, (at(11 + 14 * k), y), (at(7), at(7)), 0, 0 if i < len(rows) - 1 else 180,
                         180 if i < len(rows) - 1 else 360, 0, 2)
     cv2.line(image, (width // 2, 0), (width // 2, rows[0]), 0, 2)
     cv2.line(image, (width // 2, rows[-1]), (width // 2, height - 1), 0, 2)
     return image
+
+
+def test_symbol_drawn_far_larger_than_its_glyph_keeps_the_line_weight():
+    """A main transformer drawn 2.5 times its legend glyph, with the same 2 px lines:
+    the enlarged template has its strokes thinned back to match."""
+    glyph = winding([16])
+    drawn = winding([16], size=2.5)
+    gray = np.full((drawn.shape[0] + 80, drawn.shape[1] + 80), 255, np.uint8)
+    gray[40:40 + drawn.shape[0], 40:40 + drawn.shape[1]] = drawn
+    references = [(dict(_symbol("two", glyph), class_id=0, page=1), glyph)]
+    found = match_page(gray, _page("ocr", gray), references, [], [], [], rotations=(0, 180))
+    assert [f["symbol_id"] for f in found] == ["two"]
+    x0, y0, x1, y1 = found[0]["bbox"]
+    assert abs(x0 - 40) <= 6 and abs(x1 - (40 + drawn.shape[1])) <= 8
 
 
 def test_fuller_glyph_wins_where_all_its_strokes_are_drawn():
