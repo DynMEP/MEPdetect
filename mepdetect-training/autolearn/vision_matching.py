@@ -61,8 +61,9 @@ SCAN_SCALES = (0.55, 1.5, 2.0)
 # On those pages a near miss (a peak from NEAR_MISS up to the match threshold) is
 # searched again around itself at these fractions of its scale: a thin-lined box
 # drawn 20 % larger than its legend scores 0.65 at a 25 % larger template and 0.94
-# at the right one.
-NEAR_MISS, REFINE = 0.5, (0.88, 0.91, 0.94, 0.97, 1.03, 1.06, 1.09, 1.12)
+# at the right one. Unit breakers drawn at half their legend size peak at 0.49-0.52
+# at the 0.55 scale and score 0.78-0.87 at the right one.
+NEAR_MISS, REFINE = 0.45, (0.88, 0.91, 0.94, 0.97, 1.03, 1.06, 1.09, 1.12)
 
 
 class ProposalBudget(ValueError):

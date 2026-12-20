@@ -542,6 +542,20 @@ def test_ocr_reading_a_symbol_as_a_word_keeps_it():
     assert len(scanned) == 1
 
 
+def test_ocr_text_inside_a_legend_glyph_is_not_its_tag(tmp_path):
+    from autolearn.vision import _symbol
+
+    gray = np.full((60, 60), 255, np.uint8)
+    gray[10:48, 10:42] = _chip()
+    page = dict(page=1, extent=[0, 0, 60, 60], coordinate_system="pixels", render_scale=1,
+                native_lines=1)
+    lines = [("T3", [14, 14, 30, 24]), ("fo)", [12, 30, 40, 46])]  # native, then OCR
+    symbol = _symbol(tmp_path, gray, lines, [], page, ({}, {}),
+                     ("Breaker", [10, 10, 42, 48], "Electrical", "ocr"))
+    assert symbol["embedded_text"] == ["T3"]
+    assert symbol["embedded_text_boxes"] == [[14, 14, 30, 24]]
+
+
 def test_tag_box_needs_its_letters():
     gray = np.full((60, 140), 255, np.uint8)
     gray[10:48, 10:42] = _chip()

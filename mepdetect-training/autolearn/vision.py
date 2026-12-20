@@ -77,6 +77,10 @@ def _symbol(directory, gray, lines, vectors, page, names, row):
     # Fraction of nonblank rows/columns is a crop quality signal, never a probability.
     ink = ref < ref.mean()
     occupancy = float(np.sqrt(ink.any(0).mean() * ink.any(1).mean()))
+    # A tag is native text only. OCR reads the glyph's own strokes as words (two small
+    # circles as "o" and "fo)"), and matching looks for tags in native text only, so an
+    # OCR tag would reject every occurrence of the symbol.
+    native = lines[: page.get("native_lines", len(lines))]
     return dict(
         id=key,
         page=page["page"],
@@ -91,8 +95,8 @@ def _symbol(directory, gray, lines, vectors, page, names, row):
         vector=paths,
         descriptor=descriptor(ref),
         contours=contours(ref),
-        embedded_text=[t for t, b in lines if inside(b, box)],
-        embedded_text_boxes=[b for _, b in lines if inside(b, box)],
+        embedded_text=[t for t, b in native if inside(b, box)],
+        embedded_text_boxes=[b for _, b in native if inside(b, box)],
         orientation=0,
         scale=1.0,
         render_scale=page["render_scale"],

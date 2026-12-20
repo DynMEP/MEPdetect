@@ -4,7 +4,8 @@ import cv2
 import numpy as np
 import pytest
 
-from autolearn.vision_matching import _groups, descriptor, ink_coverage, match_page, poses
+from autolearn.vision_matching import (_groups, descriptor, ink_coverage, match_page, poses,
+                                      templates)
 
 
 def arrester(size=40):
@@ -124,6 +125,18 @@ def test_box_drawn_between_template_scales_is_refined():
     assert len(found) == 1
     assert all(abs(a - b) <= 2 for a, b in zip(found[0]["bbox"], [80, 60, 126, 106]))
     assert found[0]["score"] >= 0.75
+
+
+def test_near_miss_below_half_a_match_is_refined():
+    """A box at 0.75 of its legend peaks at 0.48 at the 0.65 template (scanned unit
+    breakers peaked at 0.487-0.498) and scores 0.76 at the right scale."""
+    gray = np.full((120, 160), 255, np.uint8)
+    gray[40:70, 60:90] = breaker(30)
+    found = list(templates(gray, breaker(), (0,), (0.65,), refine=True))
+    assert len(found) == 1
+    box, score, _, _ = found[0]
+    assert all(abs(a - b) <= 2 for a, b in zip(box, [60, 40, 90, 70]))
+    assert score >= 0.75
 
 
 def test_one_symbol_at_two_scales_is_one_proposal():
