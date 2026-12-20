@@ -418,7 +418,8 @@
     function list() {
         const host = byId('region-list'), items = [];
         const label = r => 'Page ' + r.page + ': ' + (r.kind === 'exclude' ? 'exclude' :
-            r.kind === 'drop' ? 'delete reference "' + (r.description || '') + '"' : r.description);
+            r.kind === 'drop' ? 'delete reference "' + (r.description || '') + '"' : r.description) +
+            (r.counted ? ' (also counted)' : '');
         for (const r of saved()) {
             const removed = removals.some(k => same(k, r));
             const row = node('li', label(r)); row.dataset.state = removed || r.kind === 'drop' ? 'removed' : r.kind;
@@ -514,7 +515,7 @@
             description: entry.description || ''};
         [start, end] = fraction(entry.bbox);
         picking = held = undefined; byId('pick-text').classList.remove('btn-primary');
-        byId('region-type').value = 'symbol';
+        byId('region-type').value = region?.counted ? 'counted' : 'symbol';
         byId('description').value = suggested = editing.description;
         textBox = (region || entry).text_bbox || null;
         focus = {page: entry.page, bbox: entry.bbox};
@@ -554,6 +555,7 @@
         if (!description) throw Error('Enter the symbol description.');
         const row = {page: editing.page, bbox: selectionBox(start, end), description};
         if (textBox) row.text_bbox = textBox;
+        if (byId('region-type').value === 'counted') row.counted = true;
         if (editing.source === 'auto') row.replaces = editing.bbox;
         else if (!same(row, editing)) removals = [...removals.filter(k => !same(k, editing)), {page: editing.page, bbox: editing.bbox}];
         pending = pending.filter(r => !same(r, row) && !(r.kind === 'drop' && same(r, editing))).concat([row]);
@@ -712,6 +714,7 @@
             row.description = byId('description').value.trim();
             if (!row.description) throw Error('Enter the symbol description.');
             if (textBox) row.text_bbox = textBox;
+            if (byId('region-type').value === 'counted') row.counted = true;
         }
         pending = pending.filter(r => !same(r, row)).concat([row]);
         start = end = undefined; textBox = null; byId('description').value = suggested = '';

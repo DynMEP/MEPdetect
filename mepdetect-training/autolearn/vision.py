@@ -245,7 +245,10 @@ def analyze(
                     # Remove a wrong automatic reference; the area stays searchable.
                     rows = [row for row in rows if iou(row[1], box) < 0.45]
                     continue
-                excluded.append(box)
+                if not region.get("counted"):
+                    # A legend reference is not a symbol to count. One marked on the
+                    # symbol itself in the drawing is: its area stays searchable.
+                    excluded.append(box)
                 if region.get("kind") == "exclude":
                     rows = [row for row in rows if not inside(row[1], box)]
                     continue

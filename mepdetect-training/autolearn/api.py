@@ -130,7 +130,7 @@ def state(directory: Directory):
             drawing["marked_regions"] = [
                 dict(page=r["page"], bbox=r["bbox"], kind=r.get("kind", "symbol"),
                      description=r.get("description", ""), text_bbox=r.get("text_bbox"),
-                     replaces=r.get("replaces"))
+                     replaces=r.get("replaces"), counted=bool(r.get("counted")))
                 for r in saved.get(drawing["id"], [])
             ]
         for model in result["models"]:

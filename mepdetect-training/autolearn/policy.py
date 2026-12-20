@@ -119,6 +119,9 @@ class Region(Payload):
     text_bbox: tuple[float, float, float, float] | None = None
     # The automatic reference a corrected symbol box replaces, when they barely overlap.
     replaces: tuple[float, float, float, float] | None = None
+    # A reference marked on the symbol itself in the drawing, where no legend shows
+    # it: the area stays searchable, so this symbol is counted too.
+    counted: bool = False
 
     @model_validator(mode="after")
     def valid(self):
@@ -127,6 +130,8 @@ class Region(Payload):
             self.kind == "symbol" and not self.description.strip()
         ):
             raise ValueError("Select a nonempty region and describe the symbol")
+        if self.counted and self.kind != "symbol":
+            raise ValueError("Only a symbol reference can be counted")
         return self
 
 

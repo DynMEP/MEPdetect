@@ -674,6 +674,26 @@ def test_legend_reference_keeps_its_text_box_and_can_be_corrected(tmp_path):
     assert manual["text_bbox"] == [78, 70, 110, 82] and manual["method"] == "manual"
 
 
+def test_reference_marked_in_the_drawing_can_be_counted(tmp_path):
+    """A symbol no legend shows, marked where it is drawn: as a plain reference its
+    own place is left out; counted, it is proposed there and at its other copies."""
+    path = tmp_path / "plan.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=400, height=200)
+        for x in (100, 260):
+            page.draw_rect((x, 80, x + 24, 104), width=1.2)
+            page.draw_line((x, 104), (x + 24, 80), width=1.2)
+            page.draw_circle((x + 6, 87), 3, width=1)
+        doc.save(str(path))
+    mark = dict(page=1, bbox=[98, 78, 126, 106], description="Instrument transformer")
+    plain = analyze(path, tmp_path / "a", ["Instrument transformer"], [mark], ocr=False)
+    counted = analyze(path, tmp_path / "b", ["Instrument transformer"], [dict(mark, counted=True)],
+                      ocr=False)
+    lefts = lambda result: sorted(round(c["bbox"][0]) for c in result["candidates"])
+    assert len(lefts(plain)) == 1 and abs(lefts(plain)[0] - 260) <= 3
+    assert len(lefts(counted)) == 2 and abs(lefts(counted)[0] - 100) <= 3
+
+
 def test_description_read_beside_and_inside_a_box(tmp_path):
     from autolearn.vision_pages import pdf_words, text_beside, text_inside
 

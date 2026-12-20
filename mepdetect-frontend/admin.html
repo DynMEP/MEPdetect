@@ -9,7 +9,7 @@
     <link rel="stylesheet" href="/css/mepdetect.css?v=2">
     <link rel="stylesheet" href="/css/app.css?v=2">
     <link rel="stylesheet" href="/css/autolearn.css?v=6">
-    <script src="/js/autolearn.js?v=12" defer></script>
+    <script src="/js/autolearn.js?v=13" defer></script>
     <script src="/assets/branding.js?v=2"></script>
     <script src="/js/apply-branding.js" defer></script>
 </head>
@@ -106,12 +106,12 @@
                 </div>
                 <div class="section" id="al-region-panel" hidden>
                     <h2 class="section-title">Mark legend regions</h2>
-                    <p>Drag around one symbol without its label. Its legend text fills the description; correct it, or use Pick text and drag over the right text. Then add it to the list. To correct a reference or a proposal, click its box (or Show in drawing in the library). Drag inside the dashed box to move it, or its corners and sides to resize it; a reference's description text shows dashed in blue. Edit the description (the list offers the legend descriptions), then Save changes, or delete the reference or reject the proposal. Proposal corrections apply at once and are kept when the drawing is extracted again. Mark every change you need, then extract once: each extraction searches all sheets again.</p>
+                    <p>Drag around one symbol without its label. Its legend text fills the description; correct it, or use Pick text and drag over the right text. Then add it to the list. To correct a reference or a proposal, click its box (or Show in drawing in the library). Drag inside the dashed box to move it, or its corners and sides to resize it; a reference's description text shows dashed in blue. Edit the description (the list offers the legend descriptions), then Save changes, or delete the reference or reject the proposal. Proposal corrections apply at once and are kept when the drawing is extracted again. A symbol no legend shows can be marked where it is drawn as "Reference, also counted": it is then a reference and a counted symbol. Mark every change you need, then extract once: each extraction searches all sheets again.</p>
                     <div class="al-preview"><canvas id="al-canvas" aria-label="Drawing page for legend region selection"></canvas></div>
                     <div class="al-row">
                         <label>Zoom<select id="al-zoom"><option value="1">Fit</option><option value="2">2x</option><option value="4">4x</option><option value="6">6x</option><option value="8">8x</option><option value="12">12x</option><option value="16">16x</option></select></label>
                         <label class="al-consent"><input type="checkbox" id="al-show-proposals" checked>Show proposals</label>
-                        <label>Region<select id="al-region-type"><option value="symbol">Reference</option><option value="exclude">Exclude</option></select></label>
+                        <label>Region<select id="al-region-type"><option value="symbol">Reference</option><option value="counted">Reference, also counted</option><option value="exclude">Exclude</option></select></label>
                         <label>Description<input id="al-description" maxlength="512" list="al-legend-names" placeholder="Enter adds to the list"></label><datalist id="al-legend-names"></datalist>
                         <button class="btn" id="al-pick-text" type="button" title="Drag a box over the legend text to use it as the description">Pick text</button>
                         <button class="btn" id="al-add-region" type="button" disabled>Add to list</button>
