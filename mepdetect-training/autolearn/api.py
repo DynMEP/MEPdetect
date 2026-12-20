@@ -126,10 +126,11 @@ def state(directory: Directory):
         saved = {r["id"]: r.get("regions", []) for r in items(db, "drawings")}
         for drawing in result["drawings"]:
             drawing["pages"] = [public(p) for p in drawing.get("pages", [])]
-            # Regions are operator input: page, box, kind and description only.
+            # Regions are operator input: page, boxes, kind and description only.
             drawing["marked_regions"] = [
                 dict(page=r["page"], bbox=r["bbox"], kind=r.get("kind", "symbol"),
-                     description=r.get("description", ""))
+                     description=r.get("description", ""), text_bbox=r.get("text_bbox"),
+                     replaces=r.get("replaces"))
                 for r in saved.get(drawing["id"], [])
             ]
         for model in result["models"]:
@@ -262,9 +263,12 @@ def extract(key: str, payload: Extraction, directory: Directory):
             if not page:
                 raise ValueError("Unknown page")
             l, t, r, b = page["extent"]
-            x, y, right, bottom = region.bbox
-            if x < l or y < t or right > r or bottom > b:
-                raise ValueError("Region outside drawing")
+            for box in (region.bbox, region.text_bbox, region.replaces):
+                if box is None:
+                    continue
+                x, y, right, bottom = box
+                if x < l or y < t or right > r or bottom > b:
+                    raise ValueError("Region outside drawing")
         return {"job_id": enqueue(db, "extract", dict(drawing_id=key, **payload.model_dump()))}
 
 
@@ -380,10 +384,11 @@ def text(key: str, payload: TextQuery, directory: Directory):
     if page is None:
         raise ValueError("Unknown page")
     if page["coordinate_system"] != "pdf_points":
-        return {"text": ""}
+        return {"text": "", "bbox": None}
     words = pdf_words(checked_path(directory, drawing), payload.page)
     read = text_beside if payload.mode == "beside" else text_inside
-    return {"text": read(words, list(payload.bbox))}
+    found, box = read(words, list(payload.bbox), with_box=True)
+    return {"text": found, "bbox": box}
 
 
 @router.get("/drawings/{key}/takeoff")

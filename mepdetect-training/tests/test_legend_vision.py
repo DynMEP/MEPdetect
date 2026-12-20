@@ -641,6 +641,39 @@ def test_picture_match_needs_strokes_on_vector_sheets(tmp_path):
     assert abs((hits[0][0] + hits[0][2]) / 2 - 52) < 4 and abs((hits[0][1] + hits[0][3]) / 2 - 50) < 4
 
 
+def _two_row_legend(path):
+    with fitz.open() as doc:
+        key = doc.new_page(width=400, height=200)
+        key.insert_text((25, 30), "ELECTRICAL SYMBOLS")
+        _mark(key, 46, 76)
+        key.insert_text((80, 80), "Outlet")
+        key.draw_rect((36, 110, 56, 130))
+        key.insert_text((80, 124), "Junction box")
+        doc.save(str(path))
+
+
+def test_legend_reference_keeps_its_text_box_and_can_be_corrected(tmp_path):
+    path = tmp_path / "legend.pdf"
+    _two_row_legend(path)
+    found = analyze(path, tmp_path / "a", ["Outlet", "Junction box"], ocr=False)["symbols"]
+    outlet = next(s for s in found if s["description"] == "Outlet")
+    x0, y0, x1, y1 = outlet["text_bbox"]
+    assert 78 <= x0 < 82 and y0 < 80 < y1 and x1 < 120  # the word, not the symbol
+
+    # Drop the automatic reference: the other row stays.
+    drop = dict(page=1, bbox=outlet["bbox"], kind="drop")
+    left = analyze(path, tmp_path / "b", ["Outlet", "Junction box"], [drop], ocr=False)["symbols"]
+    assert [s["description"] for s in left] == ["Junction box"]
+
+    # A corrected box that barely overlaps the old one replaces it, with its text box.
+    fixed = dict(page=1, bbox=[40, 70, 75, 100], description="Duplex outlet",
+                 text_bbox=[78, 70, 110, 82], replaces=outlet["bbox"])
+    again = analyze(path, tmp_path / "c", ["Outlet", "Junction box"], [fixed], ocr=False)["symbols"]
+    assert sorted(s["description"] for s in again) == ["Duplex outlet", "Junction box"]
+    manual = next(s for s in again if s["description"] == "Duplex outlet")
+    assert manual["text_bbox"] == [78, 70, 110, 82] and manual["method"] == "manual"
+
+
 def test_description_read_beside_and_inside_a_box(tmp_path):
     from autolearn.vision_pages import pdf_words, text_beside, text_inside
 
@@ -664,3 +697,7 @@ def test_description_read_beside_and_inside_a_box(tmp_path):
     assert text_beside(words, [24, 109, 36, 121]) == "JUNCTION BOX"
     assert text_beside(words, [300, 200, 310, 210]) == ""
     assert text_inside(words, [78, 60, 250, 80]) == "125 VOLT DUPLEX RECEPTACLE ABOVE COUNTER."
+    text, box = text_beside(words, [24, 58, 36, 70], with_box=True)
+    assert text == "125 VOLT DUPLEX RECEPTACLE ABOVE COUNTER." and 79 <= box[0] <= 81 and box[3] > 70
+    assert text_beside(words, [300, 200, 310, 210], with_box=True) == ("", None)
+    assert text_inside(words, [300, 200, 310, 210], with_box=True) == ("", None)

@@ -162,17 +162,20 @@ def _text_lines(words):
     return list(lines.values())
 
 
-def text_inside(words, box):
-    """Words whose centre lies in the box, read line by line."""
+def text_inside(words, box, with_box=False):
+    """Words whose centre lies in the box, read line by line. with_box also returns
+    the box around those words (None when there are none)."""
     chosen = [
         w
         for w in words
         if box[0] <= (w[0][0] + w[0][2]) / 2 <= box[2] and box[1] <= (w[0][1] + w[0][3]) / 2 <= box[3]
     ]
-    return " ".join(t for _, t in sorted(_text_lines(chosen), key=lambda r: (r[0][1], r[0][0])))[:512]
+    rows = sorted(_text_lines(chosen), key=lambda r: (r[0][1], r[0][0]))
+    text = " ".join(t for _, t in rows)[:512]
+    return (text, union([b for b, _ in rows]) if rows else None) if with_box else text
 
 
-def text_beside(words, box):
+def text_beside(words, box, with_box=False):
     """The legend paragraph to the right of a symbol box.
 
     Start from the line nearest the symbol's centre in the next column, then
@@ -191,7 +194,7 @@ def text_beside(words, box):
         and len(r[1].strip()) > 2  # a tag beside the symbol (P, a, 2) is not its description
     ]
     if not near:
-        return ""
+        return ("", None) if with_box else ""
     first = min(near, key=lambda r: abs((r[0][1] + r[0][3]) / 2 - centre) + 0.2 * (r[0][0] - box[2]))
     column = sorted((r for r in lines if abs(r[0][0] - first[0][0]) <= 3), key=lambda r: r[0][1])
     k = column.index(first)
@@ -211,7 +214,8 @@ def text_beside(words, box):
     while end + 1 < len(column) and joined(end, end + 1):
         end += 1
     rows = column[max(start, k - 5) : min(end, k + 5) + 1]
-    return " ".join(" ".join(t.split()) for _, t in rows)[:512]
+    text = " ".join(" ".join(t.split()) for _, t in rows)[:512]
+    return (text, union([b for b, _ in rows])) if with_box else text
 
 
 def read_pages(path: Path, warnings, ocr=True):
@@ -458,7 +462,9 @@ def caption_grid(gray, lines, scale):
                 min(gray.shape[1], left + x + w + pad),
                 min(gray.shape[0], top + y + h + pad),
             ]
-            rows.append((description, [v / scale for v in box], "electrical", "ocr_grid"))
+            label = union([b for _, b in captions])
+            rows.append((description, [v / scale for v in box], "electrical", "ocr_grid",
+                         [v / scale for v in label]))
     if len(rows) < max(6, 0.85 * len(centers) * len(bands)):
         return []
     return rows
@@ -569,7 +575,7 @@ def legend_rows(gray, lines, vectors, page):
         # budget above still counts those rows, so a dense sheet stays manual.
         near = [f for f in found if f[2][0] - head[0] <= DESCRIPTION_REACH * f[3]]
         for description, glyph, box in _aligned(near):
-            rows.append((description, glyph, discipline(title), page["method"]))
+            rows.append((description, glyph, discipline(title), page["method"], box))
             members.extend([glyph, box])
         exclusions.append(union(members))
     width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]

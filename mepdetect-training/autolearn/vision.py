@@ -61,7 +61,8 @@ def _region(region, page):
 
 
 def _symbol(directory, gray, lines, vectors, page, names, row):
-    description, box, trade, method = row
+    description, box, trade, method, *rest = row
+    text_box = rest[0] if rest else None
     ref = crop(gray, box, page["render_scale"])
     if min(ref.shape) < 3 or max(ref.shape) > 1024 or ref.std() < 3:
         if method == "manual":
@@ -97,6 +98,8 @@ def _symbol(directory, gray, lines, vectors, page, names, row):
         contours=contours(ref),
         embedded_text=[t for t, b in native if inside(b, box)],
         embedded_text_boxes=[b for _, b in native if inside(b, box)],
+        # Where the description is written, in the same units as bbox.
+        text_bbox=cad_box(text_box, page) if text_box else None,
         orientation=0,
         scale=1.0,
         render_scale=page["render_scale"],
@@ -238,6 +241,10 @@ def analyze(
                 if region["page"] != number:
                     continue
                 box = _region(region, page)
+                if region.get("kind") == "drop":
+                    # Remove a wrong automatic reference; the area stays searchable.
+                    rows = [row for row in rows if iou(row[1], box) < 0.45]
+                    continue
                 excluded.append(box)
                 if region.get("kind") == "exclude":
                     rows = [row for row in rows if not inside(row[1], box)]
@@ -246,12 +253,17 @@ def analyze(
                 if not normalize(description) or len(description) > 512:
                     raise ValueError("Manual references require a description")
                 rows = [row for row in rows if iou(row[1], box) < 0.45]
+                if region.get("replaces"):
+                    old = _region(dict(bbox=region["replaces"]), page)
+                    rows = [row for row in rows if iou(row[1], old) < 0.45]
+                text = region.get("text_bbox")
                 manual.append(
                     (
                         description,
                         box,
                         region.get("discipline") or discipline(description),
                         "manual",
+                        _region(dict(bbox=text), page) if text else None,
                     )
                 )
             for row in manual + rows:

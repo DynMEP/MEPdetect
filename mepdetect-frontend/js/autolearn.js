@@ -317,16 +317,20 @@
     // saved regions to remove.
     let preview, start, end, drawing, selectedPage, focus, pending = [], removals = [];
     // Description help: a suggestion read beside the symbol, or text picked with a box.
-    let picking, held, suggested = '';
+    // textBox is where that description is written on the sheet.
+    let picking, held, suggested = '', textBox = null;
+    // A reference being corrected: {source: 'auto' | 'saved', page, bbox, description}.
+    let editing;
     const canvas = byId('canvas'), ctx = canvas.getContext('2d');
     const tones = {symbol: '#15803d', exclude: '#b91c1c', pending: '#1952cf', removed: '#94a3b8', focus: '#ea580c',
-        proposal: '#7c3aed', accepted: '#0d9488', rejected: '#94a3b8'};
+        proposal: '#7c3aed', accepted: '#0d9488', rejected: '#94a3b8', reference: '#15803d', text: '#0891b2'};
     const same = (a, b) => a.page === b.page && a.bbox.every((v, i) => Math.abs(v - b.bbox[i]) < 0.01);
     const saved = () => state?.drawings.find(d => d.id === drawing?.id)?.marked_regions || [];
     const extracting = () => (state?.jobs || []).some(j => j.kind === 'extract' && ['queued', 'running'].includes(j.status));
     function closeRegion() {
-        preview?.close(); preview = start = end = drawing = selectedPage = focus = picking = held = undefined;
-        suggested = ''; byId('pick-text').classList.remove('btn-primary');
+        preview?.close(); preview = start = end = drawing = selectedPage = focus = picking = held = editing = undefined;
+        suggested = ''; textBox = null; byId('pick-text').classList.remove('btn-primary');
+        byId('editing').hidden = true;
         pending = []; removals = [];
         canvas.width = canvas.height = 1; byId('region-panel').hidden = true; byId('region-list').replaceChildren();
     }
@@ -368,8 +372,10 @@
         const proposals = byId('show-proposals').checked ? state.candidates.filter(c =>
             c.drawing_id === drawing.id && c.bbox).map(c => [c,
             ['APPROVED', 'AUTO_ACCEPTED'].includes(c.status) ? 'accepted' : c.status === 'REJECTED' ? 'rejected' : 'proposal']) : [];
-        const rows = proposals.concat(saved().map(r => [r, removals.some(k => same(k, r)) ? 'removed' : r.kind]))
-            .concat(pending.map(r => [r, 'pending']));
+        const dropped = r => pending.some(k => k.kind === 'drop' && same(k, r));
+        const rows = proposals.concat(references().map(r => [r, dropped(r) ? 'removed' : 'reference']))
+            .concat(saved().map(r => [r, removals.some(k => same(k, r)) || r.kind === 'drop' ? 'removed' : r.kind]))
+            .concat(pending.map(r => [r, r.kind === 'drop' ? 'removed' : 'pending']));
         for (const [r, tone] of rows) {
             if (r.page !== selectedPage.page) continue;
             ctx.setLineDash(['removed', 'rejected'].includes(tone) ? [width * 3, width * 2] : []);
@@ -380,6 +386,13 @@
             // Highlight with a halo: the box itself may sit on a saved region.
             const [x, y, w, h] = toCanvas(focus.bbox), pad = 4 * width;
             ctx.strokeStyle = tones.focus; ctx.lineWidth = 2 * width;
+            ctx.strokeRect(x - pad, y - pad, w + 2 * pad, h + 2 * pad);
+        }
+        // The description text of the selected or edited reference, dashed.
+        const text = textBox || (focus?.page === selectedPage.page ? focus.text_bbox : null);
+        if (text) {
+            ctx.setLineDash([width * 3, width * 2]); ctx.strokeStyle = tones.text; ctx.lineWidth = 1.5 * width;
+            const [x, y, w, h] = toCanvas(text), pad = 2 * width;
             ctx.strokeRect(x - pad, y - pad, w + 2 * pad, h + 2 * pad);
         }
         ctx.setLineDash([width * 2, width]);
@@ -393,19 +406,26 @@
     }
     function list() {
         const host = byId('region-list'), items = [];
-        const label = r => 'Page ' + r.page + ': ' + (r.kind === 'exclude' ? 'exclude' : r.description);
+        const label = r => 'Page ' + r.page + ': ' + (r.kind === 'exclude' ? 'exclude' :
+            r.kind === 'drop' ? 'delete reference "' + (r.description || '') + '"' : r.description);
         for (const r of saved()) {
             const removed = removals.some(k => same(k, r));
-            const row = node('li', label(r)); row.dataset.state = removed ? 'removed' : r.kind;
+            const row = node('li', label(r)); row.dataset.state = removed || r.kind === 'drop' ? 'removed' : r.kind;
             const button = node('button', removed ? 'Keep' : 'Remove'); button.type = 'button'; button.className = 'btn btn-sm';
             button.onclick = () => {
                 removals = removed ? removals.filter(k => !same(k, r)) : [...removals, {page: r.page, bbox: r.bbox}];
                 render();
             };
-            row.append(' ', button); items.push(row);
+            row.append(' ', button);
+            if (!removed && r.kind === 'symbol' && r.page === selectedPage?.page) {
+                const edit = node('button', 'Edit'); edit.type = 'button'; edit.className = 'btn btn-sm';
+                edit.onclick = () => beginEdit(r);
+                row.append(' ', edit);
+            }
+            items.push(row);
         }
         pending.forEach((r, i) => {
-            const row = node('li', label(r) + ' (new)'); row.dataset.state = 'pending';
+            const row = node('li', label(r) + ' (new)'); row.dataset.state = r.kind === 'drop' ? 'removed' : 'pending';
             const button = node('button', 'Undo'); button.type = 'button'; button.className = 'btn btn-sm';
             button.onclick = () => { pending.splice(i, 1); render(); };
             row.append(' ', button); items.push(row);
@@ -415,7 +435,9 @@
         byId('apply-region').disabled = !changes || running;
         byId('apply-region').textContent = 'Extract (' + pending.length + ' new, ' + removals.length + ' removed)';
         byId('apply-region').title = running ? 'Wait for the running extraction: it would overwrite this list.' : '';
-        byId('add-region').disabled = picking || !(start && end && start[0] !== end[0] && start[1] !== end[1]);
+        const box = !!(start && end && start[0] !== end[0] && start[1] !== end[1]);
+        byId('add-region').disabled = picking || !box || !!editing;
+        byId('save-edit').disabled = picking || !box;
         byId('pick-text').disabled = selectedPage?.coordinate_system !== 'pdf_points';
     }
     function locate(entry) {
@@ -427,13 +449,84 @@
         const [d, page] = locate(entry);
         if (drawing?.id !== d.id || selectedPage?.page !== page.page) await region(d, page);
         else byId('region-panel').scrollIntoView({block: 'start'});
-        focus = {page: page.page, bbox: entry.bbox};
+        focus = {page: page.page, bbox: entry.bbox, text_bbox: entry.text_bbox};
         if (Number(byId('zoom').value) < 4) byId('zoom').value = '4';
-        zoom(); render();
-        const [x, y, w, h] = toCanvas(entry.bbox), k = canvas.clientWidth / canvas.width, view = canvas.parentElement;
+        zoom();
+        // A legend reference opens for correction; a detection is only highlighted.
+        if (entry.description != null && !entry.symbol_id) beginEdit(entry); else render();
+        const area = entry.text_bbox ? [Math.min(entry.bbox[0], entry.text_bbox[0]), Math.min(entry.bbox[1], entry.text_bbox[1]),
+            Math.max(entry.bbox[2], entry.text_bbox[2]), Math.max(entry.bbox[3], entry.text_bbox[3])] : entry.bbox;
+        const [x, y, w, h] = toCanvas(area), k = canvas.clientWidth / canvas.width, view = canvas.parentElement;
         view.scrollLeft = (x + w / 2) * k - view.clientWidth / 2;
         view.scrollTop = (y + h / 2) * k - view.clientHeight / 2;
-        message('Page ' + page.page + ': the orange box marks ' + (entry.description || 'the detection') + '.');
+        if (!editing) message('Page ' + page.page + ': the orange box marks ' + (entry.description || 'the detection') + '.');
+    }
+    // Automatic legend references of the open page that no saved region stands for.
+    function references() {
+        if (!drawing || !selectedPage) return [];
+        return (state?.symbols || []).filter(s => s.drawing_id === drawing.id && s.page === selectedPage.page &&
+            s.bbox && s.method !== 'manual');
+    }
+    function fraction(bbox) {
+        const [x, y, w, h] = toCanvas(bbox);
+        return [[x / canvas.width, y / canvas.height], [(x + w) / canvas.width, (y + h) / canvas.height]];
+    }
+    // Load a reference into the selection: its box, description and text box. Drag a new
+    // box or use Pick text to correct them, then save, or delete the reference.
+    function beginEdit(entry) {
+        const region = entry.method === 'manual' ? saved().find(r => same(r, entry)) : saved().includes(entry) ? entry : null;
+        editing = {source: region ? 'saved' : 'auto', page: entry.page, bbox: entry.bbox,
+            description: entry.description || ''};
+        [start, end] = fraction(entry.bbox);
+        picking = held = undefined; byId('pick-text').classList.remove('btn-primary');
+        byId('region-type').value = 'symbol';
+        byId('description').value = suggested = editing.description;
+        textBox = (region || entry).text_bbox || null;
+        focus = {page: entry.page, bbox: entry.bbox};
+        byId('editing').hidden = false;
+        byId('editing-label').textContent = 'Editing "' + editing.description + '" (' +
+            (region ? 'marked region' : 'automatic reference') + ').';
+        render();
+        message(textBox ? 'Drag a new box to change the symbol area, Pick text to change the description text, then Save changes.' :
+            'No description text is saved for this reference: use Pick text to mark it, or type the description.');
+    }
+    function endEdit() {
+        editing = undefined; start = end = undefined; textBox = null;
+        byId('description').value = suggested = '';
+        byId('editing').hidden = true; render();
+    }
+    function saveEdit() {
+        if (!editing) return;
+        if (!start || !end || start[0] === end[0] || start[1] === end[1]) throw Error('Drag the symbol area first.');
+        const description = byId('description').value.trim();
+        if (!description) throw Error('Enter the symbol description.');
+        const row = {page: editing.page, bbox: selectionBox(start, end), description};
+        if (textBox) row.text_bbox = textBox;
+        if (editing.source === 'auto') row.replaces = editing.bbox;
+        else if (!same(row, editing)) removals = [...removals.filter(k => !same(k, editing)), {page: editing.page, bbox: editing.bbox}];
+        pending = pending.filter(r => !same(r, row) && !(r.kind === 'drop' && same(r, editing))).concat([row]);
+        endEdit();
+        message('Correction added to the list. Extract to apply it.');
+    }
+    function deleteEdit() {
+        if (!editing) return;
+        if (editing.source === 'saved') {
+            if (!removals.some(k => same(k, editing))) removals = [...removals, {page: editing.page, bbox: editing.bbox}];
+        } else {
+            pending = pending.filter(r => !same(r, editing)).concat([{page: editing.page, bbox: editing.bbox, kind: 'drop',
+                description: editing.description}]);
+        }
+        endEdit();
+        message('Deletion added to the list. Extract to apply it.');
+    }
+    // A click without a drag selects the reference under the pointer, the smallest first.
+    function pick(at) {
+        const [px, py] = toPage(at), tolerance = 3 * (selectedPage.extent[2] - selectedPage.extent[0]) / canvas.clientWidth;
+        const hits = saved().filter(r => r.kind === 'symbol' && r.page === selectedPage.page).concat(references())
+            .filter(r => px >= Math.min(r.bbox[0], r.bbox[2]) - tolerance && px <= Math.max(r.bbox[0], r.bbox[2]) + tolerance &&
+                py >= Math.min(r.bbox[1], r.bbox[3]) - tolerance && py <= Math.max(r.bbox[1], r.bbox[3]) + tolerance);
+        const area = r => Math.abs((r.bbox[2] - r.bbox[0]) * (r.bbox[3] - r.bbox[1]));
+        return hits.sort((a, b) => area(a) - area(b))[0];
     }
     function point(e) {
         const box = canvas.getBoundingClientRect(), clamp = x => Math.max(0, Math.min(1, x));
@@ -448,16 +541,28 @@
     canvas.onpointerup = e => {
         if (!canvas.hasPointerCapture(e.pointerId)) return;
         end = point(e); canvas.releasePointerCapture(e.pointerId);
-        if (start[0] === end[0] || start[1] === end[1]) { render(); return; }
+        if (start[0] === end[0] || start[1] === end[1]) {
+            const hit = !picking && pick(end);
+            if (picking) [start, end] = held || [undefined, undefined];
+            else start = end = undefined;
+            if (hit) { focus = {page: hit.page, bbox: hit.bbox}; beginEdit(hit); } else render();
+            return;
+        }
         if (picking) {
             // The text box only reads words; the symbol selection comes back.
             const box = selectionBox(start, end);
             [start, end] = held || [undefined, undefined];
-            picking = held = undefined; byId('pick-text').classList.remove('btn-primary'); render();
+            picking = held = undefined; byId('pick-text').classList.remove('btn-primary');
+            textBox = box; render();
             perform(async () => {
-                const text = await readText(box, 'inside');
-                if (!text) throw Error('No PDF text in that box. Type the description.');
-                byId('description').value = suggested = text;
+                const found = await readText(box, 'inside');
+                if (found.bbox) { textBox = found.bbox; render(); }
+                if (!found.text) {
+                    byId('description').focus();
+                    message('Description text area marked. This sheet has no PDF text there: type the description.');
+                    return;
+                }
+                byId('description').value = suggested = found.text;
                 byId('description').focus();
                 message('Description taken from the marked text. Edit it if needed.');
             });
@@ -466,15 +571,16 @@
         render();
         if (byId('region-type').value !== 'symbol') return;
         byId('description').focus();
-        if (selectedPage.coordinate_system !== 'pdf_points') return;
+        if (editing || selectedPage.coordinate_system !== 'pdf_points') return;  // a correction keeps its text
         const description = byId('description');
         if (description.value.trim() && description.value !== suggested) return;  // keep typed text
         const box = selectionBox(start, end);
         perform(async () => {
-            const text = await readText(box, 'beside');
-            description.value = suggested = text;
+            const found = await readText(box, 'beside');
+            description.value = suggested = found.text;
+            textBox = found.bbox || null; render();
             description.focus(); description.select();
-            message(text ? 'Description suggested from the legend text beside the symbol. Edit it if needed.' :
+            message(found.text ? 'Description suggested from the legend text beside the symbol. Edit it if needed.' :
                 'No legend text beside the symbol. Type it or use Pick text.');
         });
     };
@@ -484,7 +590,7 @@
     }
     async function readText(bbox, mode) {
         const result = await request('drawings/' + drawing.id + '/text', 'POST', {page: selectedPage.page, bbox, mode});
-        return (result.text || '').trim();
+        return {text: (result.text || '').trim(), bbox: result.bbox || null};
     }
     byId('pick-text').onclick = () => {
         picking = !picking; held = undefined;
@@ -499,13 +605,19 @@
         else {
             row.description = byId('description').value.trim();
             if (!row.description) throw Error('Enter the symbol description.');
+            if (textBox) row.text_bbox = textBox;
         }
         pending = pending.filter(r => !same(r, row)).concat([row]);
-        start = end = undefined; byId('description').value = suggested = '';
+        start = end = undefined; textBox = null; byId('description').value = suggested = '';
         render(); message(pending.length + ' new region(s) in the list.');
     }
     byId('add-region').onclick = () => perform(async () => addRegion());
-    byId('description').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); perform(async () => addRegion()); } };
+    byId('save-edit').onclick = () => perform(async () => saveEdit());
+    byId('delete-ref').onclick = () => perform(async () => deleteEdit());
+    byId('cancel-edit').onclick = () => { endEdit(); message(''); };
+    byId('description').onkeydown = e => {
+        if (e.key === 'Enter') { e.preventDefault(); perform(async () => editing ? saveEdit() : addRegion()); }
+    };
     byId('close-region').onclick = () => {
         if ((pending.length || removals.length) && !confirm('Discard the regions in the list?')) return;
         closeRegion();

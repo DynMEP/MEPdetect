@@ -111,13 +111,21 @@ class Settings(Payload):
 class Region(Payload):
     page: int = Field(ge=1)
     bbox: tuple[float, float, float, float]
-    kind: Literal["exclude", "symbol"] = "symbol"
+    # symbol: a reference; exclude: an area not counted; drop: remove the automatic
+    # legend reference at this box, without excluding the area.
+    kind: Literal["exclude", "symbol", "drop"] = "symbol"
     description: str = Field("", max_length=512)
+    # Where the description is written on the sheet, to show and correct it.
+    text_bbox: tuple[float, float, float, float] | None = None
+    # The automatic reference a corrected symbol box replaces, when they barely overlap.
+    replaces: tuple[float, float, float, float] | None = None
 
     @model_validator(mode="after")
     def valid(self):
-        x, y, right, bottom = self.bbox
-        if x >= right or y >= bottom or (self.kind == "symbol" and not self.description.strip()):
+        boxes = [b for b in (self.bbox, self.text_bbox, self.replaces) if b is not None]
+        if any(b[0] >= b[2] or b[1] >= b[3] for b in boxes) or (
+            self.kind == "symbol" and not self.description.strip()
+        ):
             raise ValueError("Select a nonempty region and describe the symbol")
         return self
 

@@ -27,7 +27,7 @@ def test_grid_captions_match_unrotated_pdf_points_and_exclude_full_key():
     meta = dict(method="pdf_and_ocr", render_scale=2, extent=[0, 0, 280, 200])
     rows, excluded = legend_rows(image, lines, [], meta)
     assert len(rows) == 9 and excluded == [meta["extent"]]
-    for i, (text, box, discipline, method) in enumerate(rows):
+    for i, (text, box, discipline, method, _) in enumerate(rows):
         assert text == lines[i][0]
         assert discipline == "electrical" and method == "ocr_grid"
         assert box[0] < (106 + 170 * (i % 3)) / 2 < box[2]

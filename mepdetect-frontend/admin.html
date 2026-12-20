@@ -8,8 +8,8 @@
     <title>Admin Dashboard - MEPdetect</title>
     <link rel="stylesheet" href="/css/mepdetect.css?v=2">
     <link rel="stylesheet" href="/css/app.css?v=2">
-    <link rel="stylesheet" href="/css/autolearn.css?v=5">
-    <script src="/js/autolearn.js?v=8" defer></script>
+    <link rel="stylesheet" href="/css/autolearn.css?v=6">
+    <script src="/js/autolearn.js?v=9" defer></script>
     <script src="/assets/branding.js?v=2"></script>
     <script src="/js/apply-branding.js" defer></script>
 </head>
@@ -106,7 +106,7 @@
                 </div>
                 <div class="section" id="al-region-panel" hidden>
                     <h2 class="section-title">Mark legend regions</h2>
-                    <p>Drag around one symbol without its label. Its legend text fills the description; correct it, or use Pick text and drag over the right text. Then add it to the list. Mark every symbol you need, then extract once: each extraction searches all sheets again.</p>
+                    <p>Drag around one symbol without its label. Its legend text fills the description; correct it, or use Pick text and drag over the right text. Then add it to the list. To correct a reference already marked, click its box (or Show in drawing in the library): its description text shows dashed in blue; drag a new box, use Pick text or edit the description, then Save changes, or Delete reference. Mark every change you need, then extract once: each extraction searches all sheets again.</p>
                     <div class="al-preview"><canvas id="al-canvas" aria-label="Drawing page for legend region selection"></canvas></div>
                     <div class="al-row">
                         <label>Zoom<select id="al-zoom"><option value="1">Fit</option><option value="2">2x</option><option value="4">4x</option><option value="6">6x</option></select></label>
@@ -116,7 +116,12 @@
                         <button class="btn" id="al-pick-text" type="button" title="Drag a box over the legend text to use it as the description">Pick text</button>
                         <button class="btn" id="al-add-region" type="button" disabled>Add to list</button>
                         <button class="btn btn-primary" id="al-apply-region" type="button" disabled>Extract</button><button class="btn" id="al-close-region" type="button">Close</button></div>
-                    <p class="al-key"><span data-state="symbol">Reference</span><span data-state="exclude">Exclude</span><span data-state="pending">New</span><span data-state="removed">To remove</span><span data-state="proposal">Proposal</span><span data-state="accepted">Approved proposal</span><span data-state="focus">Selected card</span></p>
+                    <div class="al-row" id="al-editing" hidden>
+                        <span id="al-editing-label"></span>
+                        <button class="btn btn-primary" id="al-save-edit" type="button">Save changes</button>
+                        <button class="btn btn-danger" id="al-delete-ref" type="button">Delete reference</button>
+                        <button class="btn" id="al-cancel-edit" type="button">Cancel</button></div>
+                    <p class="al-key"><span data-state="symbol">Reference</span><span data-state="exclude">Exclude</span><span data-state="pending">New</span><span data-state="removed">To remove</span><span data-state="proposal">Proposal</span><span data-state="accepted">Approved proposal</span><span data-state="focus">Selected card</span><span data-state="text">Description text</span></p>
                     <ol id="al-region-list" class="al-region-list"></ol>
                 </div>
                 <div class="section">

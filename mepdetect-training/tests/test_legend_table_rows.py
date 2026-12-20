@@ -42,5 +42,5 @@ def test_parameter_table_and_symbol_noise_are_not_legend_rows():
     page = dict(method="ocr", render_scale=1, extent=[0, 0, 1100, 420])
     rows, _ = legend_rows(image, lines, [], page)
     assert [r[0] for r in rows] == list(names)
-    for (_, box, _, _), i in zip(rows, range(len(names))):
+    for (_, box, *_), i in zip(rows, range(len(names))):
         assert box[0] < 117 < box[2] and box[1] < 80 + 40 * i < box[3] + 4
